@@ -1,14 +1,52 @@
 import { NextRequest, NextResponse } from "next/server";
-import { AccessToken, AgentDispatchClient, RoomServiceClient } from "livekit-server-sdk";
+import {
+  AccessToken,
+  RoomAgentDispatch,
+  RoomConfiguration,
+  RoomServiceClient,
+} from "livekit-server-sdk";
+import { requireAuth } from "@/lib/auth";
+import { queryFast } from "@/lib/db";
+import { guardApiRequestAsync, isSafeId, isSafeRoom } from "@/lib/security";
+
+const AGENT_NAME = "synap-tutor";
+
+function buildRoomConfig(metadata: string): RoomConfiguration {
+  return new RoomConfiguration({
+    emptyTimeout: 300,
+    maxParticipants: 5,
+    agents: [
+      new RoomAgentDispatch({
+        agentName: AGENT_NAME,
+        metadata,
+      }),
+    ],
+  });
+}
 
 export async function GET(req: NextRequest) {
-  const room = req.nextUrl.searchParams.get("room");
-  const username = req.nextUrl.searchParams.get("username");
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
 
-  if (!room) {
-    return NextResponse.json({ error: 'Missing "room" query parameter' }, { status: 400 });
-  } else if (!username) {
-    return NextResponse.json({ error: 'Missing "username" query parameter' }, { status: 400 });
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "livekit-token", limit: 30, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const room = req.nextUrl.searchParams.get("room");
+  const rawUsername = req.nextUrl.searchParams.get("username")?.trim() || auth.session.name;
+  const topic = req.nextUrl.searchParams.get("topic")?.trim().slice(0, 160) || "";
+  const uploadId = req.nextUrl.searchParams.get("uploadId")?.trim() || "";
+  const rejoin = req.nextUrl.searchParams.get("rejoin") === "true";
+  const checkExisting = req.nextUrl.searchParams.get("checkExisting") === "true";
+
+  if (!isSafeRoom(room)) {
+    return NextResponse.json({ error: 'Invalid or missing "room" parameter' }, { status: 400 });
+  }
+  if (!rawUsername || rawUsername.length > 48) {
+    return NextResponse.json({ error: 'Invalid or missing "username" parameter' }, { status: 400 });
   }
 
   const apiKey = process.env.LIVEKIT_API_KEY;
@@ -16,81 +54,76 @@ export async function GET(req: NextRequest) {
   const wsUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL;
 
   if (!apiKey || !apiSecret || !wsUrl) {
-    return NextResponse.json({ error: "LiveKit Server Environment Variables not set" }, { status: 500 });
+    return NextResponse.json(
+      { error: "LiveKit Server Environment Variables not set" },
+      { status: 500 }
+    );
   }
 
-  const httpHost = wsUrl.replace('wss://', 'https://').replace('ws://', 'http://');
+  // Enforce room ownership if a saved session already belongs to another user.
+  let resolvedUploadId = isSafeId(uploadId) ? uploadId : "";
+  if (rejoin || checkExisting) {
+    const res = await queryFast<{ owner_id: string; upload_id: string | null }>(
+      `SELECT owner_id, upload_id FROM sessions WHERE room = $1 LIMIT 1`,
+      [room],
+      700
+    );
+    const existing = res?.rows[0];
+    if (existing?.owner_id && existing.owner_id !== auth.session.uid) {
+      return NextResponse.json({ error: "Forbidden room" }, { status: 403 });
+    }
+    if (!resolvedUploadId && existing?.upload_id && isSafeId(existing.upload_id)) {
+      resolvedUploadId = existing.upload_id;
+    }
+  }
 
-  const rejoin = req.nextUrl.searchParams.get("rejoin") === "true";
+  const dispatchMetadata = JSON.stringify({
+    ownerId: auth.session.uid,
+    ...(topic ? { topic } : {}),
+    ...(resolvedUploadId ? { uploadId: resolvedUploadId } : {}),
+  });
 
   try {
-    const roomService = new RoomServiceClient(httpHost, apiKey, apiSecret);
+    let shouldAttachRoomConfig = true;
 
-    if (rejoin) {
-      // On page reload: try to join the existing room WITHOUT destroying it
-      // This preserves the running agent and its state
-      let roomExists = false;
+    if (rejoin || checkExisting) {
+      const httpHost = wsUrl.replace("wss://", "https://").replace("ws://", "http://");
+      const roomService = new RoomServiceClient(httpHost, apiKey, apiSecret);
       try {
         const rooms = await roomService.listRooms([room]);
-        roomExists = rooms.length > 0;
-      } catch {}
-
-      if (!roomExists) {
-        // Room was already cleaned up — create fresh
-        await roomService.createRoom({ name: room, emptyTimeout: 300, maxParticipants: 5 });
-        console.log(`✅ Room "${room}" recreated (was gone)`);
-
-        try {
-          const dispatchClient = new AgentDispatchClient(httpHost, apiKey, apiSecret);
-          const dispatch = await dispatchClient.createDispatch(room, 'synap-tutor');
-          console.log(`✅ Agent dispatched to room "${room}", dispatch ID: ${dispatch.id}`);
-        } catch (e: any) {
-          console.error(`⚠️ Agent dispatch failed:`, e.message);
+        if (rooms.length > 0) {
+          shouldAttachRoomConfig = false;
         }
-      } else {
-        console.log(`♻️ Rejoining existing room "${room}" (agent preserved)`);
-      }
-    } else {
-      // Fresh join: delete old room, create new, dispatch agent
-      try {
-        await roomService.deleteRoom(room);
-        console.log(`🗑️ Cleared old room "${room}"`);
-      } catch {}
-
-      await roomService.createRoom({ 
-        name: room, 
-        emptyTimeout: 300,
-        maxParticipants: 5,
-      });
-      console.log(`✅ Room "${room}" created fresh`);
-
-      try {
-        const dispatchClient = new AgentDispatchClient(httpHost, apiKey, apiSecret);
-        const dispatch = await dispatchClient.createDispatch(room, 'synap-tutor');
-        console.log(`✅ Agent dispatched to room "${room}", dispatch ID: ${dispatch.id}`);
-      } catch (e: any) {
-        console.error(`⚠️ Agent dispatch failed:`, e.message);
+      } catch {
+        // Fall back to attaching roomConfig so the join succeeds.
       }
     }
 
-    // Generate user token
+    const identitySuffix = Math.random().toString(36).slice(2, 7);
+    const safeIdentity = `${rawUsername.replace(/[^a-zA-Z0-9_-]/g, "_")}-${identitySuffix}`;
+
     const at = new AccessToken(apiKey, apiSecret, {
-      identity: username,
-      name: username,
-      ttl: '1h',
+      identity: safeIdentity,
+      name: rawUsername,
+      ttl: "2h",
     });
-    at.addGrant({ 
-      roomJoin: true, 
-      room: room, 
-      canPublish: true, 
-      canSubscribe: true, 
+
+    at.addGrant({
+      roomJoin: true,
+      room,
+      canPublish: true,
+      canSubscribe: true,
       canPublishData: true,
     });
-    const token = await at.toJwt();
 
-    return NextResponse.json({ token });
-  } catch (error: any) {
-    console.error("Error generating token:", error);
-    return NextResponse.json({ error: "Failed to generate token", details: error.message }, { status: 500 });
+    if (shouldAttachRoomConfig) {
+      at.roomConfig = buildRoomConfig(dispatchMetadata);
+    }
+
+    const token = await at.toJwt();
+    return NextResponse.json({ token, uploadId: resolvedUploadId || null });
+  } catch (error: unknown) {
+    console.error("Error generating LiveKit token:", error);
+    return NextResponse.json({ error: "Failed to generate token" }, { status: 500 });
   }
 }

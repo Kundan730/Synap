@@ -1,260 +1,139 @@
 # Synap
 
-> Real-time AI tutor with a live whiteboard. Speak naturally, the AI generates math graphs, 3D simulations, code sandboxes, Manim animations, and diagrams on the fly while it explains.
-
-🌐 **Live demo**: https://synap-five.vercel.app
-🏆 Built in 48 hours of the **NMIT Hackathon**
+> Real-time multimodal AI tutor with a live interactive whiteboard. Speak naturally, share your screen or front camera, upload PDFs for live retrieval, and work inside a split code editor, math graphs, geometry constructions, Manim animations, simulations, and spaced-repetition flashcards.
 
 ---
 
-## What it does
-
-Synap is a real-time learning companion. You speak (or type), the AI responds in voice, and as it explains it actively populates a shared whiteboard with the right visual for the concept. The AI decides which tool to call — graphing, geometry, animation, code editor, drawing — based on what you're learning.
+## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│                          BROWSER (Next.js)                       │
-│  ┌──────────────────────────┐    ┌────────────────────────────┐  │
-│  │   Live AI Whiteboard     │    │  Chat / Notes / Quiz panel │  │
-│  │   (one of 9 view modes)  │    │  + voice transcript        │  │
-│  └──────────────────────────┘    └────────────────────────────┘  │
-└────────────┬───────────────────────────────────┬─────────────────┘
-             │ WebRTC (LiveKit)                  │ HTTP
-             ▼                                   ▼
-   ┌─────────────────────┐               ┌────────────────────┐
-   │  LiveKit Voice      │               │  Next.js API       │
-   │  Agent (agent.ts)   │               │  routes            │
-   │                     │               │                    │
-   │  Gemini Live        │  data channel │  /api/manim   ─────┼──▶ Modal (Python)
-   │  native audio +     │ ◀────────────▶│  /api/visualize    │      Manim render
-   │  tool calls         │  TOOL_CALL    │  /api/upload  ─────┼──▶ Gemini
-   │                     │  events       │  /api/session ─────┼──▶ MongoDB
-   └─────────────────────┘               └────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                         BROWSER (Next.js 16)                         │
+│  ┌──────────────────────────────┐  ┌──────────────────────────────┐  │
+│  │     Live AI Whiteboard       │  │ Chat / Notes / Summary /     │  │
+│  │  (9 modes + laser pointer +  │  │ Files + Study Pack Export    │  │
+│  │   self-healing auto-fix)     │  │                              │  │
+│  └──────────────────────────────┘  └──────────────────────────────┘  │
+└───────────────────┬────────────────────────────────┬─────────────────┘
+                    │ WebRTC audio +                 │ Same-origin HTTP
+                    │ binary vision stream           │ + signed HttpOnly
+                    │ (synap.vision.bin, 1 FPS)      │   session cookie
+                    ▼                                ▼
+         ┌──────────────────────┐        ┌──────────────────────────┐
+         │  LiveKit Voice Agent │        │    Next.js API Routes    │
+         │      (agent.ts)      │        │  /api/auth/[action]      │
+         │                      │        │  /api/livekit            │
+         │  gemini-4-live       │        │  /api/visualize (SSE)    │
+         │  native audio +      │◀──────▶│  /api/manim (+ BYTEA)    │
+         │  realtimeInput.video │  data/ │  /api/upload + /api/rag  │
+         │  + 15 agent tools    │ stream │  /api/memory             │
+         └──────────────────────┘        │  /api/flashcards         │
+                                         │  /api/notes + /api/vision│
+                                         │  /api/session(s)         │
+                                         └────────────┬─────────────┘
+                                                      ▼
+                                         Neon Lakebase Postgres
+                                           + Modal (Manim MP4)
+                                           + Optional Upstash Redis
 ```
 
 ---
 
-## ✨ Features (what actually ships)
+## Key Features
 
-### Real-time conversation
-- **Voice agent** powered by Gemini Live native-audio (`gemini-2.5-flash-native-audio-dialog`) over LiveKit WebRTC. Sub-second latency, natural turn-taking, multilingual.
-- **Text chat** alongside voice — the agent reads from the same chat channel.
+### Real-time voice & vision
+- **Native audio voice tutor** powered by `gemini-4-live` over LiveKit WebRTC (`v1beta`), with interruption handling and `thinkingLevel: MINIMAL` by default.
+- **Direct local-only screen sharing & camera feed**: frames stay out of WebRTC video tracks and stream as diff-gated binary JPEG chunks (`synap.vision.bin`, `1 FPS` cap) directly into `gemini-4-live`'s `sendRealtimeInput({ video })`.
+- **Dynamic reasoning (`deep_reason`)**: offloads hard proofs, debugging, and architecture trade-offs without blocking the live call.
 
-### Live AI whiteboard — 9 visual modes, all triggered by the agent
-| Tool | Use case |
+### Live AI whiteboard (9 modes + HUD)
+| Mode | Engine |
 |---|---|
-| 📊 **Mermaid** | flowcharts, state machines, ER diagrams |
-| 📈 **Desmos** | algebra, calculus, function plotting |
-| 📐 **GeoGebra** | geometry, 3D solids, constructions |
-| 🎬 **Manim** | 3Blue1Brown-style animated math/CS explanations (Python rendered server-side via Modal) |
-| 🌐 **Interactive HTML applets** | three.js, p5.js, Leaflet, Chart.js — generated by Gemini in a sandboxed iframe |
-| 💻 **Live code sandbox** | Sandpack-powered React / JS / TS / Vue sandbox the agent populates with full working apps |
-| 🎥 **YouTube embed** | when an existing video is the right answer |
-| ✏️ **Drawing board** | Tldraw freehand for student sketches |
-| 🧪 **Interactive quiz** | MCQ with explanation, agent-generated |
+| Code | Native split-pane editor (scrollable textarea + synchronized line gutter + draggable divider) with instant sandboxed `iframe` output for React, HTML, JavaScript, TypeScript, and Vue |
+| Mermaid | Flowcharts, state machines, sequence & ER diagrams (`securityLevel: "strict"`) |
+| Desmos | Interactive algebra & calculus graphing (`NEXT_PUBLIC_DESMOS_API_KEY` override supported) |
+| GeoGebra | 2D/3D geometry constructions with automatic resize handling |
+| Manim | 3Blue1Brown-style MP4 animations rendered on Modal, stored in Postgres `BYTEA` (`/api/manim/video/[id]` with HTTP `Range`) with async job polling |
+| HTML Applets | Sandboxed `iframe` (`sandbox="allow-scripts"` + strict CSP + CDN allowlist) with `postMessage` runtime error capture |
+| YouTube | Privacy-enhanced `youtube-nocookie.com` embeds with strict 11-char ID validation |
+| Drawing Board | Tldraw freehand sketching inspectable by the tutor |
+| Quiz | MCQ with explanation, bounds-checked grading, and one-click flashcard save |
 
-The agent picks the right one — you don't switch tabs.
+Plus:
+- **Self-healing canvas**: runtime errors from `HTMLAppletRenderer` or `CodeSandbox` trigger debounced auto-fixes (up to 2 attempts per generation).
+- **Live laser pointer & HUD callouts**: `annotate_whiteboard` supports `pointer: { xPct, yPct, label, target, line }` overlays.
+- **Study Pack export**: download Markdown (`.md`) or print/save as PDF.
 
-### Document understanding (RAG-lite)
-- **Upload a PDF on `/upload`** → `pdf-parse` extracts text, Gemini extracts a list of teachable concepts, both persisted to MongoDB.
-- **Click any concept chip** → opens a session with that topic pre-loaded *and the full PDF text injected as agent context*. The agent can answer specific questions ("what's the answer to question 5?", "summarize chapter 3", "explain this with reference to the document").
-- **In-session Files tab** → drag-drop PDFs or images mid-session. PDFs get parsed and indexed automatically; images are described by Gemini Vision. Click *"Ask AI about this"* to push the file's content to the agent so you can query it conversationally.
-
-### Session sidebar (4 tabs)
-- **Chat** — text + voice transcript with the agent
-- **Notes** — one-click AI-generated bullet-point study notes from the conversation so far
-- **Summary** — one-click narrative recap of the session
-- **Files** — in-session uploads with status badges, AI processing, and *"Ask AI about this"* attachment
-
-### Persistence + analytics
-- Every session's whiteboard state, messages, and view mode auto-saves to MongoDB Atlas (debounced).
-- `/dashboard` shows real recent sessions, message counts, unique topics.
-- `/analytics` charts real weekly activity, top topics, and which whiteboard tools have been used most.
-
-### Security
-- AI-generated HTML runs in a `sandbox="allow-scripts"` iframe — opaque origin, can't reach session cookies or call same-origin APIs.
-- Mermaid runs in `securityLevel: "strict"` mode — no HTML labels, no JS injection from agent-generated diagrams.
-- All API routes validate inputs (room IDs, file sizes, state shape) and cap payload sizes.
+### Memory, RAG & Spaced Repetition
+- **Zero-friction private workspaces**: signed HMAC-SHA256 `HttpOnly` cookie (`synap_session`). Guests automatically receive an isolated workspace; signing in or registering migrates guest data into the account.
+- **Database**: Neon Lakebase Postgres (`src/lib/db.ts`, `DATABASE_URL`). Schema initializes idempotently on first use across 9 tables (`users`, `sessions`, `uploads`, `doc_chunks`, `viz_cache`, `manim_videos`, `manim_jobs`, `flashcards`, `learner_profiles`).
+- **Cross-session learner memory** (`/api/memory`): preferred teaching style, mastered concepts, and auto-tracked weak spots from missed quizzes.
+- **Chunked PDF RAG** (`/api/upload` + `/api/rag`): PDF magic-byte check, page/timeout caps, overlapping chunks in `doc_chunks` with optional `gemini-embedding-001` vectors and BM25 + RRF ranking (`search_document` agent tool).
+- **SM-2 Spaced Repetition** (`/api/flashcards`): save from quizzes, voice chat (`save_flashcard`), or auto-generate from notes; review due cards on `/dashboard` and view retention on `/analytics`.
 
 ---
 
-## 🛠 Tech stack
+## Setup
 
-| Layer | Tech |
-|---|---|
-| Framework | Next.js 16 (App Router, Turbopack) + React 19 + Tailwind v4 |
-| Realtime voice | LiveKit Cloud + `@livekit/agents` + `@livekit/agents-plugin-google` |
-| LLM | Google Gemini 2.5 Flash native audio (realtime) + Gemini 2.5 Pro (Manim code-gen) + Gemini 2.5 Flash (chat, visualize, transcribe, upload concept extraction) |
-| Manim renderer | [Modal](https://modal.com) (Python serverless: ffmpeg + LaTeX + Cairo + Manim 0.18) |
-| Document parsing | `pdf-parse` |
-| Persistence | MongoDB Atlas (sessions, uploads collections) |
-| Visualization libraries | Mermaid, Desmos API, GeoGebra `deployggb.js`, three.js / p5.js / Leaflet / Chart.js (via the HTML applet path), Sandpack, Tldraw, Recharts |
-| Animation | Framer Motion |
-| TTS (fallback, currently unused) | ElevenLabs |
-
----
-
-## 🚀 Setup
-
-### Prerequisites
-
-- Node 20+
-- A Modal account (free tier is plenty for the Manim path)
-- Accounts / API keys for: Gemini, LiveKit Cloud, MongoDB Atlas
-
-### 1. Clone + install
-
+### 1. Install dependencies
 ```bash
-git clone https://github.com/Kundan730/Synap.git
-cd Synap
 npm install
 ```
 
-### 2. Environment variables
-
-Create `.env.local` at the repo root:
-
+### 2. Environment variables (`.env.local`)
 ```bash
-# Google Gemini — used for chat, visualizations, transcribe, Manim code-gen, concept extraction
+# Required — Gemini
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.5-flash             # optional override; default flash
 
-# LiveKit Cloud — realtime voice + WebRTC rooms
+# Required — LiveKit Cloud
 LIVEKIT_API_KEY=
 LIVEKIT_API_SECRET=
 NEXT_PUBLIC_LIVEKIT_URL=wss://your-project.livekit.cloud
 
-# MongoDB — session persistence + uploaded document concepts
-MONGODB_URI=mongodb+srv://user:pass@cluster.mongodb.net/
+# Required — Neon Lakebase Postgres
+DATABASE_URL=postgresql://...
+DATABASE_URL_UNPOOLED=postgresql://...
 
-# Modal — serverless Manim renderer
-MODAL_MANIM_URL=https://<your-username>--synap-manim-render-manim.modal.run
-MODAL_MANIM_TOKEN=<a long random string you generate, must match Modal secret>
+# Recommended — Session cookie signing secret (32+ random bytes in production)
+SESSION_SECRET=
 
-# Optional — only needed if you wire up alternate paths
-ELEVENLABS_API_KEY=
-ZOOM_SDK_KEY=
-ZOOM_SDK_SECRET=
+# Optional — Modal Manim worker
+MODAL_MANIM_URL=
+MODAL_MANIM_TOKEN=
+
+# Optional — Distributed rate limiting (Upstash Redis REST)
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
+
+# Optional — Tuning & overrides
+GEMINI_LIVE_MODEL=gemini-4-live
+GEMINI_LIVE_VOICE=Puck
+GEMINI_LIVE_THINKING_LEVEL=MINIMAL
+GEMINI_LIVE_PROACTIVITY=false
+GEMINI_LIVE_AFFECTIVE=false
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_CODE_MODEL=gemini-2.5-flash
+GEMINI_MANIM_MODEL=gemini-2.5-flash
+GEMINI_REASONING_MODEL=gemini-2.5-flash
+GEMINI_EMBED_MODEL=gemini-embedding-001
+ALLOWED_ORIGINS=
+TRUST_PROXY_HOPS=1
+NEXT_PUBLIC_DESMOS_API_KEY=
+LIVEKIT_DISABLE_BVC=false
+AGENT_IDLE_PROCESSES=1
 ```
 
-### 3. Deploy the Manim Modal app (one-time)
-
+### 3. Run & verify
 ```bash
-pip install modal
-modal token new                                 # OAuth login
-
-# Create the shared secret used by /api/manim and the Modal function
-TOKEN=$(openssl rand -hex 32)
-modal secret create synap-manim MODAL_MANIM_TOKEN=$TOKEN
-
-# Deploy the Python renderer
-modal deploy modal/manim_app.py
-# Modal will print the public URL — paste it into MODAL_MANIM_URL
-echo "MODAL_MANIM_URL=<paste URL here>" >> .env.local
-echo "MODAL_MANIM_TOKEN=$TOKEN" >> .env.local
-```
-
-The first deploy takes ~3 minutes (LaTeX install). Subsequent deploys are seconds.
-
-### 4. Run
-
-```bash
-npm run dev      # starts Next.js + the LiveKit voice agent in parallel
-```
-
-Or run them separately:
-
-```bash
-npm run dev:next     # Next.js dev server only
-npm run dev:agent    # voice agent only (tsx agent.ts dev)
-```
-
-Open http://localhost:3000 → click **Start Live Session** → unmute your mic → say *"animate the Pythagorean theorem"* and watch.
-
----
-
-## 📁 Project layout
-
-```
-agent.ts                            # LiveKit voice agent (Gemini Live + tools)
-modal/manim_app.py                  # Modal Python — Manim → mp4 endpoint
-src/
-├── app/
-│   ├── page.tsx                    # Landing
-│   ├── session/page.tsx            # Live session UI (whiteboard + chat + voice)
-│   ├── upload/page.tsx             # PDF upload + concept extraction
-│   ├── dashboard/page.tsx          # Real session list + stats from Mongo
-│   ├── analytics/page.tsx          # Weekly chart, top topics, tool usage
-│   └── api/
-│       ├── chat/route.ts           # Streaming Gemini chat
-│       ├── visualize/route.ts      # Mermaid + HTML applet generation
-│       ├── manim/route.ts          # Gemini Pro → Manim code → Modal → mp4 (auto-retry)
-│       ├── notes/route.ts          # Chat history → AI-generated notes / summary
-│       ├── vision/route.ts         # Image → Gemini Vision description (in-session uploads)
-│       ├── transcribe/route.ts     # Audio → Gemini transcribe
-│       ├── voice/route.ts          # ElevenLabs TTS (currently unused)
-│       ├── livekit/route.ts        # Mints LiveKit room JWTs + dispatches agent
-│       ├── zoom/route.ts           # Zoom Video SDK signatures (currently unused)
-│       ├── session/route.ts        # GET/POST per-room state to Mongo
-│       ├── sessions/route.ts       # Aggregate sessions for dashboard/analytics
-│       └── upload/route.ts         # PDF → text + concepts; GET-by-id returns full text for context
-├── components/
-│   ├── MermaidRenderer.tsx
-│   ├── DesmosRenderer.tsx
-│   ├── GeoGebraRenderer.tsx
-│   ├── ManimRenderer.tsx
-│   ├── HTMLAppletRenderer.tsx      # sandboxed iframe for AI HTML
-│   ├── CodeSandbox.tsx             # Sandpack
-│   ├── DrawingBoard.tsx            # Tldraw
-│   ├── VideoRenderer.tsx           # YouTube embed
-│   ├── QuizRenderer.tsx
-│   ├── Navbar.tsx / Footer.tsx / Logo.tsx
-└── lib/
-    ├── gemini.ts                   # Gemini REST client (per-call model override)
-    ├── elevenlabs.ts               # ElevenLabs REST client
-    └── mongodb.ts                  # Lazy Mongo client (build-safe)
+npm run dev        # Next.js + LiveKit voice agent
+npm test           # Unit tests (node:test via tsx)
+npx tsc --noEmit   # TypeScript check
+npm run lint       # ESLint
+npm run build      # Production build
 ```
 
 ---
 
-## 🧠 How the agent decides what to show
-
-The agent (`agent.ts`) registers a set of LLM tools. When Gemini Live decides a visual is needed, it calls a tool which publishes a `TOOL_CALL` data-channel message. The browser listens via `useDataChannel` and switches the whiteboard view mode. Tools currently exposed:
-
-```
-show_mermaid_diagram         → Mermaid renderer
-show_desmos_graph            → Desmos
-show_geogebra_construction   → GeoGebra
-generate_interactive_applet  → Gemini-generated HTML in sandbox iframe
-generate_manim_video         → Modal-rendered Manim mp4
-play_educational_video       → YouTube
-open_drawing_board           → Tldraw
-open_code_editor             → Sandpack
-show_quiz                    → MCQ renderer
-```
-
-Adding a new tool = three places: a new `llm.tool({...})` in `agent.ts`, a new `TOOL_CALL` branch in `useDataChannel` in `src/app/session/page.tsx`, and a renderer component.
-
----
-
-## 🗺 Roadmap (what's not built yet)
-
-The platform is intentionally focused on the in-session experience first. Things that are *not yet shipped* and we know about:
-
-- **Authentication / per-user identity** — sessions are currently global. Plug in Clerk / NextAuth + filter Mongo queries by user ID. Search the codebase for `TODO(auth):` to find every spot.
-- **Vector search / RAG with semantic retrieval** — full-text PDF context already works (we inject the full document into the agent), but for *very large* documents we'd want chunked embeddings + Mongo Atlas Vector Search instead of dumping everything.
-- **Mastery tracking across sessions** — analytics counts sessions, doesn't yet model per-user concept mastery.
-- **Adaptive quiz generation** — the agent can show one-off quizzes via the `show_quiz` tool and the user can ask for one in chat, but adaptive difficulty / weak-area targeting needs the mastery layer above.
-- **Real-time AI avatar** — explored Simli; the cascading latency on top of Gemini Live made lip-sync feel unnatural and broke voice quality, so it was removed. Reintroducing it correctly requires switching to a fully cascaded pipeline (text Gemini → ElevenLabs TTS → Simli with shared audio), which trades voice latency for visual presence.
-- **Curriculum-aware learning roadmaps** — generate personalized journeys (interview prep, exam prep, etc.).
-- **Multi-language UI** — Gemini handles the conversation in any language already; UI strings are English-only.
-
----
-
-## 📜 License
+## License
 
 MIT.
-
-## 🙏 Acknowledgments
-
-Built on top of [LiveKit Agents](https://github.com/livekit/agents-js), [Modal](https://modal.com), [Manim Community](https://www.manim.community/), [Sandpack](https://sandpack.codesandbox.io), [Tldraw](https://tldraw.com), [Mermaid](https://mermaid.js.org), [Desmos](https://www.desmos.com), and [GeoGebra](https://www.geogebra.org). Thanks to the NMIT Hackathon organizers.

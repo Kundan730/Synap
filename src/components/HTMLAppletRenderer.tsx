@@ -1,47 +1,85 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
 
-export default function HTMLAppletRenderer({ htmlCode }: { htmlCode: string }) {
+import { useEffect, useMemo, useRef } from "react";
+
+function stripAppletFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("```")) return raw;
+  const firstNewline = trimmed.indexOf("\n");
+  if (firstNewline === -1) return raw;
+  const body = trimmed.slice(firstNewline + 1);
+  if (body.trimEnd().endsWith("```")) {
+    const lastFence = body.lastIndexOf("```");
+    return body.slice(0, lastFence).trim();
+  }
+  return body.trim();
+}
+
+export interface AppletRuntimeError {
+  message: string;
+  line?: number;
+}
+
+export default function HTMLAppletRenderer({
+  htmlCode,
+  onRuntimeError,
+}: {
+  htmlCode: string;
+  onRuntimeError?: (err: AppletRuntimeError) => void;
+}) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const onErrorRef = useRef(onRuntimeError);
 
   useEffect(() => {
-    if (!htmlCode) return;
+    onErrorRef.current = onRuntimeError;
+  }, [onRuntimeError]);
 
-    let cleanHtml = htmlCode;
-    const htmlMatch = cleanHtml.match(/```html([\s\S]*?)```/);
-    if (htmlMatch) {
-      cleanHtml = htmlMatch[1].trim();
-    }
-
-    const blob = new Blob([cleanHtml], { type: "text/html" });
-    const url = URL.createObjectURL(blob);
-    setBlobUrl(url);
-    setIsLoading(false);
-
-    return () => {
-      URL.revokeObjectURL(url);
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (!onErrorRef.current) return;
+      if (iframeRef.current && event.source !== iframeRef.current.contentWindow) return;
+      const data = event.data as
+        | { source?: unknown; type?: unknown; message?: unknown; line?: unknown }
+        | null;
+      if (!data || data.source !== "synap-applet" || data.type !== "RUNTIME_ERROR") return;
+      const message = typeof data.message === "string" ? data.message.trim() : "";
+      if (!message) return;
+      const line = typeof data.line === "number" && Number.isFinite(data.line) ? data.line : undefined;
+      onErrorRef.current({ message: message.slice(0, 300), line });
     };
+
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, []);
+
+  const cleanHtml = useMemo(() => {
+    if (!htmlCode) return "";
+    return stripAppletFences(htmlCode);
   }, [htmlCode]);
 
+  if (!cleanHtml) {
+    return (
+      <div
+        style={{ width: "100%", height: "100%", minHeight: "500px" }}
+        className="rounded-[24px] overflow-hidden shadow-sm border border-slate-200 bg-black flex items-center justify-center"
+      >
+        <div className="text-white text-sm animate-pulse">Loading simulation...</div>
+      </div>
+    );
+  }
+
   return (
-    <div style={{ width: "100%", height: "100%", minHeight: "500px", position: "relative" }}
-         className="rounded-[24px] overflow-hidden shadow-sm border border-slate-200 bg-black">
-      {isLoading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-10">
-          <div className="text-white text-sm animate-pulse">Loading simulation...</div>
-        </div>
-      )}
-      {blobUrl && (
-        <iframe
-          ref={iframeRef}
-          src={blobUrl}
-          style={{ width: "100%", height: "100%", minHeight: "500px", border: "none", display: "block" }}
-          allow="accelerometer; gyroscope"
-          title="Interactive AI Applet"
-        />
-      )}
+    <div
+      style={{ width: "100%", height: "100%", minHeight: "500px", position: "relative" }}
+      className="rounded-[24px] overflow-hidden shadow-sm border border-slate-200 bg-black"
+    >
+      <iframe
+        ref={iframeRef}
+        srcDoc={cleanHtml}
+        sandbox="allow-scripts"
+        style={{ width: "100%", height: "100%", minHeight: "500px", border: "none", display: "block" }}
+        title="Interactive AI Applet"
+      />
     </div>
   );
 }

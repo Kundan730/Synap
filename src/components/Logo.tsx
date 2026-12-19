@@ -1,7 +1,3 @@
-"use client";
-
-import React from "react";
-
 interface LogoProps {
   className?: string;
   iconOnly?: boolean;
@@ -26,21 +22,21 @@ export default function Logo({ className = "", iconOnly = false, size = "md", in
     <div className={`flex items-center gap-2.5 ${className}`}>
       <div
         className={`${sizeClasses[size]} rounded-xl flex items-center justify-center transition-transform duration-300 group-hover:scale-110 shadow-sm`}
-        style={{ 
+        style={{
           background: inverted ? "white" : "var(--gradient-primary)",
-          color: inverted ? "var(--color-primary)" : "white" 
+          color: inverted ? "var(--color-primary)" : "white",
         }}
       >
-        <svg 
-          viewBox="0 0 24 24" 
-          fill="none" 
-          stroke="currentColor" 
-          strokeWidth="2.5" 
-          strokeLinecap="round" 
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
           strokeLinejoin="round"
           className={size === "sm" ? "w-4 h-4" : size === "md" ? "w-5 h-5" : "w-7 h-7"}
         >
-          {/* Abstract Synapse/S-shape Logo */}
           <path d="M12 2v4" />
           <path d="M12 18v4" />
           <path d="M4.93 4.93l2.83 2.83" />
@@ -53,8 +49,8 @@ export default function Logo({ className = "", iconOnly = false, size = "md", in
         </svg>
       </div>
       {!iconOnly && (
-        <span 
-          className={`${textClasses[size]} font-bold tracking-tight`} 
+        <span
+          className={`${textClasses[size]} font-bold tracking-tight`}
           style={{ color: inverted ? "white" : "var(--color-text)" }}
         >
           Synap

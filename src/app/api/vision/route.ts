@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { GEMINI_API_KEY, GEMINI_BASE_URL, GEMINI_MODEL } from "@/lib/gemini";
+import { requireAuth } from "@/lib/auth";
+import { geminiVisionDescribe, getGeminiApiKey } from "@/lib/gemini";
+import { guardApiRequestAsync, publicErrorMessage } from "@/lib/security";
 
 export const maxDuration = 60;
 
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB cap
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 const VISION_SYSTEM_PROMPT = `You describe educational images in a way that a tutor can use as context.
 
@@ -15,55 +17,68 @@ Given an image (a diagram, screenshot, handwritten note, photo of a textbook pag
 
 Output as plain markdown. No code fences, no preamble.`;
 
+function isValidImageMagic(buf: Buffer): boolean {
+  if (buf.length < 12) return false;
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return true;
+  // WebP
+  if (
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "vision", limit: 20, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
   try {
-    if (!GEMINI_API_KEY) {
+    if (!getGeminiApiKey()) {
       return NextResponse.json({ error: "GEMINI_API_KEY not configured" }, { status: 500 });
     }
 
     const form = await req.formData();
-    const image = form.get("image") as File | null;
-    if (!image) {
+    const entry = form.get("image");
+    if (!(entry instanceof File)) {
       return NextResponse.json({ error: "No image provided" }, { status: 400 });
     }
-    if (image.size > MAX_IMAGE_BYTES) {
-      return NextResponse.json({ error: `Image too large (max ${MAX_IMAGE_BYTES} bytes)` }, { status: 413 });
+    const image = entry;
+    if (image.size === 0 || image.size > MAX_IMAGE_BYTES) {
+      return NextResponse.json(
+        { error: `Image too large (max ${MAX_IMAGE_BYTES} bytes)` },
+        { status: 413 }
+      );
     }
     if (!image.type.startsWith("image/")) {
       return NextResponse.json({ error: "File is not an image" }, { status: 400 });
     }
 
-    // Gemini's vision model takes base64-encoded inline data alongside the prompt.
     const buf = Buffer.from(await image.arrayBuffer());
-    const base64 = buf.toString("base64");
-
-    const url = `${GEMINI_BASE_URL}/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-    const body = {
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { inlineData: { mimeType: image.type, data: base64 } },
-            { text: "Describe this image as instructed." },
-          ],
-        },
-      ],
-      systemInstruction: { parts: [{ text: VISION_SYSTEM_PROMPT }] },
-      generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
-    };
-
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      console.error("Gemini vision error:", res.status, errText);
-      return NextResponse.json({ error: `Vision API error: ${res.status}`, details: errText.slice(0, 800) }, { status: 502 });
+    if (!isValidImageMagic(buf)) {
+      return NextResponse.json({ error: "Unsupported or invalid image data" }, { status: 400 });
     }
-    const data = await res.json();
-    const description = (data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+
+    const description = (
+      await geminiVisionDescribe({
+        base64Data: buf.toString("base64"),
+        mimeType: image.type,
+        systemInstruction: VISION_SYSTEM_PROMPT,
+      })
+    ).trim();
 
     if (!description) {
       return NextResponse.json({ error: "Empty response from vision model" }, { status: 502 });
@@ -72,7 +87,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ description });
   } catch (e) {
     console.error("/api/vision error:", e);
-    const msg = e instanceof Error ? e.message : "Unknown error";
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json(
+      { error: publicErrorMessage(e, "Image analysis failed") },
+      { status: 500 }
+    );
   }
 }

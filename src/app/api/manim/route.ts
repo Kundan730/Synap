@@ -1,141 +1,298 @@
-import { NextRequest, NextResponse } from "next/server";
-import { geminiGenerate, GEMINI_API_KEY } from "@/lib/gemini";
+import crypto from "crypto";
+import { after, NextRequest, NextResponse } from "next/server";
+import { ThinkingLevel } from "@google/genai";
+import { requireAuth } from "@/lib/auth";
+import { query, queryFast } from "@/lib/db";
+import {
+  GEMINI_CODE_MODEL,
+  GEMINI_MANIM_MODEL,
+  GEMINI_MODEL,
+  geminiGenerateText,
+  getGeminiApiKey,
+  stripCodeFences,
+} from "@/lib/gemini";
+import { prevalidateManimCode } from "@/lib/manimValidate";
+import { guardApiRequestAsync, isSafeId, publicErrorMessage, readJsonBody } from "@/lib/security";
 
-// Bumped from the default route timeout — Manim renders can take 30–90s.
 export const maxDuration = 120;
+
+const MAX_VIDEO_BYTES = 12 * 1024 * 1024;
 
 const MANIM_SYSTEM_PROMPT = `You write short Manim (Python) scripts that render educational ANIMATIONS (mp4 videos).
 
 CRITICAL — YOU MUST USE self.play() — NOT self.add():
-- The script MUST contain at least 3 self.play(...) calls. self.play() is what creates animation frames; without it, Manim emits a static PNG and the render is rejected.
-- Never use self.add() to put objects on screen — always introduce them with self.play(Create(obj)) or self.play(FadeIn(obj)) or self.play(Write(obj)).
-- Every visible mobject must be introduced or transformed via self.play().
-
-OUTPUT RULES:
-- Output ONLY valid, COMPLETE Python code. No markdown fences, no commentary, no half-finished lines.
-- Every line must be syntactically valid. Never leave a statement, expression, or function call incomplete.
-- The script MUST end with a complete self.wait() call as the last statement of construct().
-- Define exactly ONE Scene subclass and name it Scene (literally "class Scene(Scene):").
+- The script MUST contain at least 3 self.play(...) calls.
+- Introduce every visible mobject via self.play(Create(obj)) or self.play(FadeIn(obj)) or self.play(Write(obj)).
+- Define exactly ONE Scene subclass named Scene (literally "class Scene(Scene):").
 - Start with: from manim import *
-- Keep the script between 20 and 60 lines. Algorithms and multi-step proofs may need the upper end of this range.
-- Use only standard Manim API (Scene, Mobject, Text, MathTex, Axes, Create, FadeIn, Transform, Write, ReplacementTransform, etc.).
-- The animation should run for 8–20 seconds total — use self.wait() between major steps so the viewer can read.
-- For math, use MathTex with double-backslash escapes (e.g. MathTex(r"\\\\frac{a}{b}")).
-- Don't import non-standard packages (no scipy, no numpy beyond np if you must).
-- Don't write to disk, don't open windows, don't use input(). Just self.add / self.play / self.wait.
+- Only use safe math/animation libraries (manim, numpy, math, random, itertools, functools, typing, collections, colorsys). Never use os, sys, subprocess, open, eval, exec, socket, urllib, or requests.
+- Keep the script 20-55 lines, syntactically complete, and end construct() with self.wait(<seconds>).
+- For math, use MathTex with raw strings and valid LaTeX (e.g. MathTex(r"\\frac{a}{b}")).
+- Output ONLY valid Python code, no markdown fences or commentary.`;
 
-BEFORE YOU FINISH: re-read your code.
-1. Count your self.play() calls — there must be at least 3.
-2. Every variable you reference must be defined.
-3. Every parenthesis and bracket must be closed.
-4. The last line of construct() must be self.wait(<seconds>).`;
+async function storeVideoInPostgres(buffer: Buffer, ownerId: string): Promise<string> {
+  const id = crypto.randomBytes(12).toString("hex");
+  await query(
+    `INSERT INTO manim_videos (id, owner_id, content_type, size_bytes, data, created_at)
+     VALUES ($1, $2, 'video/mp4', $3, $4, NOW())`,
+    [id, ownerId, buffer.byteLength, buffer]
+  );
+  return id;
+}
+
+async function generateAndRenderManim(topic: string, ownerId: string): Promise<{
+  videoUrl: string;
+  cached?: boolean;
+  sizeBytes?: number;
+}> {
+  const modalUrl = process.env.MODAL_MANIM_URL!;
+  const modalToken = process.env.MODAL_MANIM_TOKEN!;
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(`manim:${topic.trim().toLowerCase()}`)
+    .digest("hex");
+
+  const cachedRes = await queryFast<{ payload: { videoFileId?: string; videoDataUrl?: string; sizeBytes?: number } }>(
+    `SELECT payload FROM viz_cache WHERE key = $1 AND created_at > NOW() - INTERVAL '7 days' LIMIT 1`,
+    [cacheKey],
+    600
+  );
+  const cachedPayload = cachedRes?.rows[0]?.payload;
+  if (cachedPayload?.videoFileId) {
+    return {
+      videoUrl: `/api/manim/video/${cachedPayload.videoFileId}`,
+      cached: true,
+      sizeBytes: cachedPayload.sizeBytes,
+    };
+  }
+  if (cachedPayload?.videoDataUrl) {
+    return { videoUrl: cachedPayload.videoDataUrl, cached: true };
+  }
+
+  const generateCode = async (hint?: string): Promise<string> => {
+    const prompt = hint
+      ? `Previous attempt failed validation or render with: ${hint}\n\nWrite a clean, shorter, complete Manim scene explaining: "${topic}". End with self.wait().`
+      : `Write a tight, educational Manim scene (~10s animation) explaining: "${topic}".`;
+
+    const raw = await geminiGenerateText({
+      prompt,
+      systemInstruction: MANIM_SYSTEM_PROMPT,
+      model: process.env.GEMINI_MANIM_MODEL || GEMINI_MANIM_MODEL,
+      fallbackModels: [GEMINI_CODE_MODEL, GEMINI_MODEL, "gemini-2.5-flash", "gemini-3.1-flash-lite"],
+      thinkingLevel: ThinkingLevel.LOW,
+      temperature: 0.2,
+      maxTokens: 3072,
+      timeoutMs: 18_000,
+    });
+
+    return stripCodeFences(raw, "python");
+  };
+
+  const callModal = async (
+    code: string,
+    timeoutMs: number
+  ): Promise<
+    | { ok: true; videoBuffer: Buffer; sizeBytes: number }
+    | { ok: false; diagnostic: string; status: number }
+  > => {
+    const modalRes = await fetch(modalUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${modalToken}`,
+      },
+      body: JSON.stringify({ code, scene_name: "Scene", quality: "l" }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!modalRes.ok) {
+      let diagnostic = `Render server returned HTTP ${modalRes.status}`;
+      try {
+        const errJson = (await modalRes.json()) as { diagnostic?: string; error?: string };
+        if (errJson.diagnostic) diagnostic = errJson.diagnostic.slice(0, 300);
+        else if (errJson.error) diagnostic = errJson.error.slice(0, 200);
+      } catch {
+        // ignore non-JSON body
+      }
+      return { ok: false, status: modalRes.status, diagnostic };
+    }
+
+    const result = (await modalRes.json()) as { video_b64?: string; error?: string };
+    if (!result.video_b64 || result.error) {
+      return { ok: false, status: 500, diagnostic: result.error || "Missing video output" };
+    }
+
+    const videoBuffer = Buffer.from(result.video_b64, "base64");
+    if (videoBuffer.byteLength === 0 || videoBuffer.byteLength > MAX_VIDEO_BYTES) {
+      return { ok: false, status: 413, diagnostic: "Rendered video exceeded size limit" };
+    }
+    return { ok: true, videoBuffer, sizeBytes: videoBuffer.byteLength };
+  };
+
+  let code = await generateCode();
+  let precheckErr = prevalidateManimCode(code);
+  if (precheckErr) {
+    code = await generateCode(precheckErr);
+    precheckErr = prevalidateManimCode(code);
+    if (precheckErr) {
+      throw new Error(`Manim script validation failed: ${precheckErr}`);
+    }
+  }
+
+  let outcome = await callModal(code, 38_000);
+  if (!outcome.ok) {
+    const retryCode = await generateCode(outcome.diagnostic);
+    const retryCheck = prevalidateManimCode(retryCode);
+    if (retryCheck) {
+      throw new Error(`Manim retry failed validation: ${retryCheck}`);
+    }
+    outcome = await callModal(retryCode, 25_000);
+  }
+
+  if (!outcome.ok) {
+    throw new Error(`Manim render failed: ${outcome.diagnostic}`);
+  }
+
+  try {
+    const fileId = await storeVideoInPostgres(outcome.videoBuffer, ownerId);
+    await queryFast(
+      `INSERT INTO viz_cache (key, kind, payload, created_at)
+       VALUES ($1, 'manim', $2::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, created_at = NOW()`,
+      [cacheKey, JSON.stringify({ videoFileId: fileId, topic, sizeBytes: outcome.sizeBytes })],
+      900
+    );
+    return { videoUrl: `/api/manim/video/${fileId}`, sizeBytes: outcome.sizeBytes };
+  } catch {
+    return {
+      videoUrl: `data:video/mp4;base64,${outcome.videoBuffer.toString("base64")}`,
+      sizeBytes: outcome.sizeBytes,
+    };
+  }
+}
+
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "manim-status", limit: 120, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const jobId = req.nextUrl.searchParams.get("jobId");
+  if (!isSafeId(jobId)) {
+    return NextResponse.json({ error: "Invalid jobId" }, { status: 400 });
+  }
+
+  try {
+    const res = await query<{
+      job_id: string;
+      status: string;
+      topic: string;
+      video_url: string | null;
+      error: string | null;
+      cached: boolean;
+    }>(
+      `SELECT job_id, status, topic, video_url, error, cached
+       FROM manim_jobs WHERE job_id = $1 AND owner_id = $2 LIMIT 1`,
+      [jobId, auth.session.uid]
+    );
+    const job = res.rows[0];
+    if (!job) {
+      return NextResponse.json({ error: "Job not found" }, { status: 404 });
+    }
+    return NextResponse.json({
+      jobId: job.job_id,
+      status: job.status,
+      topic: job.topic,
+      videoUrl: job.video_url ?? null,
+      error: job.error ?? null,
+      cached: Boolean(job.cached),
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: publicErrorMessage(err, "Failed to check Manim job status") },
+      { status: 500 }
+    );
+  }
+}
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "manim", limit: 10, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const bodyResult = await readJsonBody<{ topic?: unknown; async?: unknown }>(req);
+  if (!bodyResult.ok) return bodyResult.response;
+
+  const topic = typeof bodyResult.data.topic === "string" ? bodyResult.data.topic.trim() : "";
+  const useAsync = Boolean(bodyResult.data.async);
+
+  if (!topic || topic.length > 600) {
+    return NextResponse.json({ error: "Valid topic is required" }, { status: 400 });
+  }
+  if (!getGeminiApiKey()) {
+    return NextResponse.json({ error: "GEMINI_API_KEY not configured" }, { status: 500 });
+  }
+  if (!process.env.MODAL_MANIM_URL || !process.env.MODAL_MANIM_TOKEN) {
+    return NextResponse.json(
+      { error: "MODAL_MANIM_URL or MODAL_MANIM_TOKEN is not configured" },
+      { status: 500 }
+    );
+  }
+
+  if (useAsync) {
+    const jobId = crypto.randomBytes(12).toString("hex");
+    const inserted = await queryFast(
+      `INSERT INTO manim_jobs (job_id, owner_id, topic, status, created_at, updated_at)
+       VALUES ($1, $2, $3, 'rendering', NOW(), NOW())`,
+      [jobId, auth.session.uid, topic],
+      1000
+    );
+    if (inserted) {
+      after(async () => {
+        try {
+          const result = await generateAndRenderManim(topic, auth.session.uid);
+          await query(
+            `UPDATE manim_jobs SET status = 'ready', video_url = $1, cached = $2, size_bytes = $3, updated_at = NOW()
+             WHERE job_id = $4`,
+            [result.videoUrl, Boolean(result.cached), result.sizeBytes ?? null, jobId]
+          );
+        } catch (err) {
+          await query(
+            `UPDATE manim_jobs SET status = 'error', error = $1, updated_at = NOW()
+             WHERE job_id = $2`,
+            [publicErrorMessage(err, "Manim render failed"), jobId]
+          ).catch(() => {});
+        }
+      });
+
+      return NextResponse.json({ jobId, status: "rendering", topic }, { status: 202 });
+    }
+  }
+
   try {
-    const { topic } = await req.json();
-
-    if (!topic || typeof topic !== "string") {
-      return NextResponse.json({ error: "topic is required" }, { status: 400 });
-    }
-    if (!GEMINI_API_KEY) {
-      return NextResponse.json({ error: "GEMINI_API_KEY not configured" }, { status: 500 });
-    }
-
-    const modalUrl = process.env.MODAL_MANIM_URL;
-    const modalToken = process.env.MODAL_MANIM_TOKEN;
-    if (!modalUrl || !modalToken) {
-      return NextResponse.json(
-        { error: "MODAL_MANIM_URL or MODAL_MANIM_TOKEN not set in .env.local" },
-        { status: 500 }
-      );
-    }
-
-    // Generate Manim code, send to Modal, return mp4. Retried once on failure
-    // because Gemini occasionally emits truncated Python (mid-line cutoff or
-    // forgotten import). A second sample usually fixes it.
-    const generateAndRender = async (regenerationHint?: string): Promise<
-      | { ok: true; result: { video_b64: string; size_bytes: number } }
-      | { ok: false; status: number; details: string }
-    > => {
-      const isTruncationError = regenerationHint && /Error|never closed|unexpected EOF|incomplete/i.test(regenerationHint);
-      const userPrompt = regenerationHint
-        ? `Your previous attempt FAILED with: ${regenerationHint}
-
-${isTruncationError
-  ? "This means your output was truncated mid-statement. Write a SHORTER, SIMPLER scene this time — fewer mobjects, simpler logic, no nested for-loops with long bodies. Every line must be syntactically complete."
-  : "Fix the specific error above."}
-
-Write a NEW, COMPLETE Manim scene that visually explains: "${topic}". The whole script must end with self.wait(). Do not truncate. Verify every parenthesis is closed and every variable is defined before submitting.`
-        : `Write a Manim scene that visually explains: "${topic}". Keep it tight and educational, ~10 seconds of animation.`;
-
-      const data = await geminiGenerate({
-        prompt: userPrompt,
-        systemInstruction: MANIM_SYSTEM_PROMPT,
-        // gemini-2.5-pro is much more reliable for longer structured code than
-        // Flash. Costs ~10x more per call (~1¢ vs ~0.1¢) but cuts truncation
-        // failures dramatically. Worth it for the Manim path specifically.
-        model: "gemini-2.5-pro",
-        temperature: 0.2,
-        maxTokens: 8192,         // Pro can use the headroom; truncation is much rarer here
-      });
-
-      let code = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const fence = code.match(/```(?:python)?\n([\s\S]*?)```/);
-      if (fence) code = fence[1].trim();
-      code = code.replace(/```python/gi, "").replace(/```/g, "").trim();
-
-      if (!code) {
-        return { ok: false, status: 500, details: "Gemini returned empty Manim code" };
-      }
-
-      const modalRes = await fetch(modalUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, scene_name: "Scene", quality: "l", token: modalToken }),
-      });
-
-      if (!modalRes.ok) {
-        const text = await modalRes.text();
-        return { ok: false, status: modalRes.status, details: text };
-      }
-
-      const result = await modalRes.json();
-      if (result.error) {
-        return { ok: false, status: 500, details: JSON.stringify(result) };
-      }
-      return { ok: true, result };
-    };
-
-    let outcome = await generateAndRender();
-
-    if (!outcome.ok) {
-      // Pull the most useful one-line summary from the error and retry once.
-      const stderr = (() => {
-        try { return JSON.parse(outcome.details).stderr ?? outcome.details; }
-        catch { return outcome.details; }
-      })();
-      const summary = stderr
-        .split("\n")
-        .reverse()
-        .find((line: string) => /Error|Played 0 animations/.test(line)) ?? stderr.slice(0, 300);
-      console.warn(`Manim attempt 1 failed (${outcome.status}): ${summary} — retrying once`);
-      outcome = await generateAndRender(summary);
-    }
-
-    if (!outcome.ok) {
-      console.error("Manim render failed after retry:", outcome.status, outcome.details);
-      return NextResponse.json(
-        { error: `Modal render failed (${outcome.status})`, details: outcome.details.slice(0, 1000) },
-        { status: 502 }
-      );
-    }
-
-    const videoDataUrl = `data:video/mp4;base64,${outcome.result.video_b64}`;
-    console.log(`✅ Manim rendered: ${outcome.result.size_bytes} bytes for "${topic}"`);
-    return NextResponse.json({ videoDataUrl, topic });
-  } catch (error: unknown) {
-    console.error("Manim API error:", error);
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const result = await generateAndRenderManim(topic, auth.session.uid);
+    return NextResponse.json({
+      topic,
+      videoUrl: result.videoUrl,
+      videoDataUrl: result.videoUrl,
+      cached: Boolean(result.cached),
+    });
+  } catch (err) {
+    console.error("Manim API error:", err);
+    return NextResponse.json(
+      { error: publicErrorMessage(err, "Manim rendering failed") },
+      { status: 502 }
+    );
   }
 }

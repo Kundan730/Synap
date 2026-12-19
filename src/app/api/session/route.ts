@@ -1,64 +1,247 @@
 import { NextRequest, NextResponse } from "next/server";
-import clientPromise from "@/lib/mongodb";
+import { z } from "zod";
+import { requireAuth } from "@/lib/auth";
+import { query } from "@/lib/db";
+import {
+  guardApiRequestAsync,
+  isSafeId,
+  isSafeRoom,
+  readJsonBody,
+} from "@/lib/security";
 
-// TODO(auth): both endpoints currently let anyone read or overwrite any
-// room's persisted state given just the room name. Tie this to an
-// authenticated user before going public.
+const MAX_STATE_BYTES = 512 * 1024;
 
-const SAFE_ROOM = /^[a-zA-Z0-9_\-:.]{1,64}$/;
-const MAX_STATE_BYTES = 512 * 1024; // 512 KB ceiling on saved session state
+const ViewModeEnum = z.enum([
+  "mermaid",
+  "desmos",
+  "html",
+  "video",
+  "drawing",
+  "code",
+  "quiz",
+  "manim",
+  "geogebra",
+]);
+
+const MessageSchema = z.object({
+  id: z.string().max(120),
+  role: z.enum(["user", "ai"]),
+  text: z.string().max(12_000),
+  time: z.string().max(32),
+  createdAt: z.number().optional(),
+});
+
+const SessionStateSchema = z.object({
+  topic: z.string().max(160).optional(),
+  uploadId: z.string().max(64).optional(),
+  messages: z.array(MessageSchema).max(500).optional(),
+  mermaidCode: z.string().max(30_000).optional(),
+  viewMode: ViewModeEnum.optional(),
+  usedModes: z.array(ViewModeEnum).max(20).optional(),
+  desmosEquations: z.array(z.string().max(500)).max(40).optional(),
+  htmlAppletCode: z.string().max(120_000).optional(),
+  videoId: z.string().max(24).optional(),
+  sandboxCode: z.string().max(80_000).optional(),
+  sandboxLang: z.string().max(32).optional(),
+  quizData: z
+    .object({
+      question: z.string().max(1000),
+      options: z.array(z.string().max(400)).min(2).max(6),
+      correctAnswerIndex: z.number().int().min(0).max(5),
+      explanation: z.string().max(2000),
+    })
+    .nullable()
+    .optional(),
+  geogebraCommands: z.array(z.string().max(400)).max(60).optional(),
+  geogebraApp: z.enum(["graphing", "geometry", "3d", "classic", "scientific"]).optional(),
+});
 
 export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "session-get", limit: 60, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
   const room = req.nextUrl.searchParams.get("room");
-  if (!room || !SAFE_ROOM.test(room)) {
+  if (!isSafeRoom(room)) {
     return NextResponse.json({ error: 'Invalid "room" parameter' }, { status: 400 });
   }
 
   try {
-    const client = await clientPromise;
-    const db = client.db("pratyax");
-    const session = await db.collection("sessions").findOne({ room });
-    return NextResponse.json({ state: session?.state ?? null });
+    const res = await query<{
+      state: unknown;
+      version: number;
+      updated_at: Date;
+      created_at: Date;
+      upload_id: string | null;
+      topic: string | null;
+    }>(
+      `SELECT state, version, updated_at, created_at, upload_id, topic
+       FROM sessions WHERE room = $1 AND owner_id = $2 LIMIT 1`,
+      [room, auth.session.uid]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return NextResponse.json({ state: null, version: 0, updatedAt: null });
+    }
+    return NextResponse.json({
+      state: row.state ?? null,
+      version: Number(row.version ?? 1),
+      updatedAt: row.updated_at ?? null,
+      createdAt: row.created_at ?? null,
+      uploadId: row.upload_id ?? null,
+      topic: row.topic ?? null,
+    });
   } catch (e) {
-    console.error("MongoDB GET error:", e);
+    console.error("Postgres session GET error:", e);
     return NextResponse.json({ error: "Failed to load session" }, { status: 500 });
   }
 }
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "session-post", limit: 120, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const bodyResult = await readJsonBody<{
+    room?: unknown;
+    state?: unknown;
+    expectedVersion?: unknown;
+  }>(req);
+  if (!bodyResult.ok) return bodyResult.response;
+
+  const { room, state, expectedVersion } = bodyResult.data;
+
+  if (!isSafeRoom(room)) {
+    return NextResponse.json({ error: 'Invalid "room"' }, { status: 400 });
+  }
+  const parsed = SessionStateSchema.safeParse(state);
+  if (!parsed.success) {
+    return NextResponse.json({ error: "Invalid session state shape" }, { status: 400 });
+  }
+
+  const validState = parsed.data;
+  const byteSize = Buffer.byteLength(JSON.stringify(validState), "utf8");
+  if (byteSize > MAX_STATE_BYTES) {
+    return NextResponse.json(
+      { error: `state too large (max ${MAX_STATE_BYTES} bytes)` },
+      { status: 413 }
+    );
+  }
+
   try {
-    const body = await req.json();
-    const room: unknown = body?.room;
-    const state: unknown = body?.state;
+    const existingRes = await query<{
+      owner_id: string;
+      version: number;
+      used_modes: string[] | null;
+    }>(`SELECT owner_id, version, used_modes FROM sessions WHERE room = $1 LIMIT 1`, [room]);
+    const existing = existingRes.rows[0];
 
-    if (typeof room !== "string" || !SAFE_ROOM.test(room)) {
-      return NextResponse.json({ error: 'Invalid "room"' }, { status: 400 });
-    }
-    if (state === null || typeof state !== "object" || Array.isArray(state)) {
-      return NextResponse.json({ error: '"state" must be an object' }, { status: 400 });
+    if (existing && existing.owner_id !== auth.session.uid) {
+      return NextResponse.json({ error: "Forbidden room" }, { status: 403 });
     }
 
-    // Reject pathological payloads before we hand them to the driver.
-    const serialised = JSON.stringify(state);
-    if (serialised.length > MAX_STATE_BYTES) {
+    const currVersion = Number(existing?.version ?? 0);
+    if (
+      typeof expectedVersion === "number" &&
+      expectedVersion > 0 &&
+      currVersion > 0 &&
+      expectedVersion !== currVersion
+    ) {
       return NextResponse.json(
-        { error: `state too large (max ${MAX_STATE_BYTES} bytes)` },
-        { status: 413 }
+        { error: "Session was updated elsewhere", version: currVersion },
+        { status: 409 }
       );
     }
 
-    const client = await clientPromise;
-    const db = client.db("pratyax");
+    const messages = validState.messages ?? [];
+    const firstUserMsg = messages.find((m) => m.role === "user")?.text;
+    const topic = (validState.topic || firstUserMsg || room).slice(0, 80);
+    const uploadId = validState.uploadId && isSafeId(validState.uploadId) ? validState.uploadId : null;
 
-    await db.collection("sessions").updateOne(
-      { room },
-      { $set: { room, state, updatedAt: new Date() } },
-      { upsert: true }
+    const mergedModes = Array.from(
+      new Set<string>([
+        ...(Array.isArray(existing?.used_modes) ? existing.used_modes : []),
+        ...(validState.usedModes ?? []),
+        ...(validState.viewMode ? [validState.viewMode] : []),
+      ])
+    ).slice(0, 12);
+
+    const now = new Date();
+    const nextVersion = currVersion + 1;
+    const nextState = { ...validState, usedModes: mergedModes };
+
+    await query(
+      `INSERT INTO sessions (room, owner_id, topic, upload_id, view_mode, used_modes, message_count, state, version, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10, $10)
+       ON CONFLICT (room) DO UPDATE SET
+         topic = EXCLUDED.topic,
+         upload_id = EXCLUDED.upload_id,
+         view_mode = EXCLUDED.view_mode,
+         used_modes = EXCLUDED.used_modes,
+         message_count = EXCLUDED.message_count,
+         state = EXCLUDED.state,
+         version = EXCLUDED.version,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        room,
+        auth.session.uid,
+        topic,
+        uploadId,
+        validState.viewMode ?? "mermaid",
+        JSON.stringify(mergedModes),
+        messages.length,
+        JSON.stringify(nextState),
+        nextVersion,
+        now,
+      ]
     );
 
+    return NextResponse.json({ success: true, version: nextVersion, updatedAt: now });
+  } catch (e) {
+    console.error("Postgres session POST error:", e);
+    return NextResponse.json({ error: "Failed to save session" }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "session-delete", limit: 30, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const room = req.nextUrl.searchParams.get("room");
+  if (!isSafeRoom(room)) {
+    return NextResponse.json({ error: 'Invalid "room"' }, { status: 400 });
+  }
+
+  try {
+    const res = await query(`DELETE FROM sessions WHERE room = $1 AND owner_id = $2`, [
+      room,
+      auth.session.uid,
+    ]);
+    if (!res.rowCount) {
+      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+    }
     return NextResponse.json({ success: true });
   } catch (e) {
-    console.error("MongoDB POST error:", e);
-    return NextResponse.json({ error: "Failed to save session" }, { status: 500 });
+    console.error("Postgres session DELETE error:", e);
+    return NextResponse.json({ error: "Failed to delete session" }, { status: 500 });
   }
 }

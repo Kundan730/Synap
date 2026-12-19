@@ -1,46 +1,80 @@
-import { NextResponse } from "next/server";
-import clientPromise from "@/lib/mongodb";
+import { NextRequest, NextResponse } from "next/server";
+import { requireAuth } from "@/lib/auth";
+import { query } from "@/lib/db";
+import { guardApiRequestAsync } from "@/lib/security";
 
-// TODO(auth): currently anyone can list every session ever stored.
-// Filter by authenticated user once identity is wired up.
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
 
-export async function GET() {
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "sessions-list", limit: 60, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const rawLimit = Number(req.nextUrl.searchParams.get("limit") || "50");
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+  const cursor = req.nextUrl.searchParams.get("cursor");
+  const cursorDate = cursor ? new Date(cursor) : null;
+  const validCursor = cursorDate && !Number.isNaN(cursorDate.getTime()) ? cursorDate : null;
+
   try {
-    const client = await clientPromise;
-    const db = client.db("pratyax");
+    const res = validCursor
+      ? await query<{
+          room: string;
+          topic: string;
+          upload_id: string | null;
+          view_mode: string;
+          used_modes: string[] | null;
+          message_count: number;
+          updated_at: Date;
+        }>(
+          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, updated_at
+           FROM sessions
+           WHERE owner_id = $1 AND updated_at < $2
+           ORDER BY updated_at DESC
+           LIMIT $3`,
+          [auth.session.uid, validCursor, limit + 1]
+        )
+      : await query<{
+          room: string;
+          topic: string;
+          upload_id: string | null;
+          view_mode: string;
+          used_modes: string[] | null;
+          message_count: number;
+          updated_at: Date;
+        }>(
+          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, updated_at
+           FROM sessions
+           WHERE owner_id = $1
+           ORDER BY updated_at DESC
+           LIMIT $2`,
+          [auth.session.uid, limit + 1]
+        );
 
-    const sessions = await db
-      .collection("sessions")
-      .find({}, {
-        projection: {
-          room: 1,
-          updatedAt: 1,
-          "state.messages": 1,
-          "state.viewMode": 1,
-        },
-      })
-      .sort({ updatedAt: -1 })
-      .limit(100)
-      .toArray();
+    const hasMore = res.rows.length > limit;
+    const page = hasMore ? res.rows.slice(0, limit) : res.rows;
+    const nextCursor =
+      hasMore && page[page.length - 1]?.updated_at
+        ? new Date(page[page.length - 1].updated_at).toISOString()
+        : null;
 
-    // Shape into something the dashboard/analytics pages can consume.
-    const summarised = sessions.map((s) => {
-      const messages: Array<{ role: string; text: string }> = s.state?.messages ?? [];
-      // First user message is usually the topic question.
-      const firstUserMsg = messages.find((m) => m.role === "user");
-      const topic = firstUserMsg?.text?.slice(0, 80) ?? s.room;
-      return {
-        room: s.room,
-        topic,
-        messageCount: messages.length,
-        updatedAt: s.updatedAt,
-        viewMode: s.state?.viewMode ?? null,
-      };
-    });
+    const sessions = page.map((s) => ({
+      room: s.room,
+      topic: s.topic || s.room,
+      uploadId: s.upload_id ?? null,
+      messageCount: Number(s.message_count ?? 0),
+      updatedAt: s.updated_at,
+      viewMode: s.view_mode || "mermaid",
+      usedModes: Array.isArray(s.used_modes) ? s.used_modes : undefined,
+    }));
 
-    return NextResponse.json({ sessions: summarised });
+    return NextResponse.json({ sessions, nextCursor, limit });
   } catch (e) {
-    console.error("MongoDB sessions list error:", e);
+    console.error("Postgres sessions list error:", e);
     return NextResponse.json({ error: "Failed to load sessions" }, { status: 500 });
   }
 }

@@ -3,12 +3,12 @@
 
 /* ===== DESIGN TOKENS ===== */
 :root {
-  /* Primary palette — Deep Navy Blue (from Prosperon) */
-  --color-primary: #1B263B;       /* Deep navy blue */
-  --color-primary-light: #2D3E5B; /* Lighter navy */
-  --color-primary-dark: #0F172A;  /* slate-900 */
+  /* Primary palette — Slate + Indigo accent */
+  --color-primary: #0F172A;       /* slate-900 */
+  --color-primary-light: #4F46E5; /* indigo-600 */
+  --color-primary-dark: #020617;  /* slate-950 */
   --color-secondary: #475569;     /* slate-600 */
-  --color-accent: #1e293b;        /* deep slate blue accent */
+  --color-accent: #4F46E5;        /* indigo-600 */
   
   /* Neutrals - Light Theme */
   --color-bg: #ffffff;
@@ -26,8 +26,8 @@
   --color-text-inverse: #ffffff;  /* Light text on dark buttons */
 
   /* Gradients */
-  --gradient-primary: linear-gradient(135deg, #0F172A, #1B263B);
-  --gradient-accent: linear-gradient(135deg, #1B263B, #38bdf8);
+  --gradient-primary: linear-gradient(135deg, #0F172A, #312E81);
+  --gradient-accent: linear-gradient(135deg, #4F46E5, #06B6D4);
   --gradient-hero: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
   --gradient-card: linear-gradient(180deg, rgba(255, 255, 255, 1) 0%, rgba(248, 250, 252, 1) 100%);
   --gradient-glow: radial-gradient(circle at center, rgba(27, 38, 59, 0.05) 0%, rgba(255,255,255,0) 70%);
@@ -174,7 +174,7 @@ body {
 
 .card:hover {
   box-shadow: var(--shadow-card-hover);
-  border-color: var(--color-border-light);
+  border-color: #cbd5e1;
 }
 
 .card-flat {
@@ -226,6 +226,12 @@ body {
   background: rgba(245, 158, 11, 0.05);
   color: #d97706;
   border-color: rgba(245, 158, 11, 0.2);
+}
+
+.badge-danger {
+  background: rgba(239, 68, 68, 0.06);
+  color: #dc2626;
+  border-color: rgba(239, 68, 68, 0.25);
 }
 
 /* Pulse dot animation */
@@ -337,6 +343,16 @@ body {
 ::selection {
   background: rgba(99, 102, 241, 0.2);
   color: var(--color-text);
+}
+
+/* Keep browser autofill clean on light surfaces */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill {
+  -webkit-text-fill-color: #0f172a;
+  -webkit-box-shadow: 0 0 0px 1000px #f8fafc inset;
+  transition: background-color 5000s ease-in-out 0s;
 }
 
 /* Responsive text utility */

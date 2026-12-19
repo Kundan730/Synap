@@ -1,153 +1,265 @@
-import { NextRequest, NextResponse } from "next/server";
-import { geminiGenerate, VISUALIZATION_SYSTEM_PROMPT, GEMINI_API_KEY } from "@/lib/gemini";
+import { createHash } from "crypto";
+import { after, NextRequest, NextResponse } from "next/server";
+import { ThinkingLevel } from "@google/genai";
+import { wrapAppletHtml } from "@/lib/appletWrap";
+import { requireAuth } from "@/lib/auth";
+import {
+  GEMINI_CODE_MODEL,
+  GEMINI_MODEL,
+  VISUALIZATION_SYSTEM_PROMPT,
+  geminiGenerateText,
+  geminiStreamText,
+  getGeminiApiKey,
+} from "@/lib/gemini";
+import { isPlausibleMermaidSyntax, sanitizeMermaidCode } from "@/lib/mermaidSanitize";
+import { queryFast } from "@/lib/db";
+import { guardApiRequestAsync, publicErrorMessage, readJsonBody } from "@/lib/security";
+
+export const maxDuration = 60;
+
+function cacheKey(type: string, topic: string, context?: string): string {
+  const norm = `${type}:${topic.trim().toLowerCase()}:${(context || "").trim().slice(0, 1500)}`;
+  return createHash("sha256").update(norm).digest("hex");
+}
+
+function buildAppletPrompt(topic: string, context?: string): string {
+  return `Build a complete, self-contained, single-file HTML5 interactive canvas / simulation / visualizer for: "${topic}".
+${context ? `Current context / iteration / bug-fix request: ${context.slice(0, 1400)}\n` : ""}
+CRITICAL RULES:
+- Output ONLY valid HTML starting with <!DOCTYPE html>. Zero markdown fences, zero explanations.
+- Choose the best rendering technology for the task (ONLY use the exact allowed CDN URLs below, zero other external URLs!):
+  - 3D Physics / Astronomy / Molecules / Geometry: Three.js r128:
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    Use standard <script> tags ONLY (never type="module" or import). Use procedural canvas textures and colors only — never fetch remote image textures.
+  - 2D Simulations / Algorithms / Fractals / Particles / Games: HTML5 Canvas 2D or p5.js (https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js)
+  - Data Charts / Dashboards: Chart.js (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js)
+  - General interactive UI / calculators / explainers / audio synths: clean HTML5 + CSS + Vanilla JS (zero external CDN needed!)
+- Make it visually stunning (sleek dark HUD, smooth 60fps requestAnimationFrame, interactive controls/sliders/play-pause/reset/presets, crisp HUD legend).
+- Fill the viewport cleanly: html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #090d16; color: #f8fafc; font-family: system-ui, sans-serif; }
+- Keep under 210 lines, complete, self-contained, and bug-free.`;
+}
+
+function scheduleVizCacheSave(key: string, kind: string, payload: Record<string, unknown>): void {
+  after(async () => {
+    try {
+      await queryFast(
+        `INSERT INTO viz_cache (key, kind, payload, created_at)
+         VALUES ($1, $2, $3::jsonb, NOW())
+         ON CONFLICT (key) DO UPDATE SET payload = EXCLUDED.payload, created_at = NOW()`,
+        [key, kind, JSON.stringify(payload)],
+        900
+      );
+    } catch {
+      // Cache write failure is non-fatal
+    }
+  });
+}
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
+  const blocked = await guardApiRequestAsync(
+    req,
+    { bucket: "visualize", limit: 30, windowMs: 60_000 },
+    auth.session.uid
+  );
+  if (blocked) return blocked;
+
+  const bodyResult = await readJsonBody<{
+    topic?: unknown;
+    context?: unknown;
+    type?: unknown;
+    stream?: unknown;
+  }>(req);
+  if (!bodyResult.ok) return bodyResult.response;
+
   try {
-    const { topic, context, type } = await req.json();
+    const { topic, context, type, stream } = bodyResult.data;
 
-    if (!topic) {
-      return Response.json({ error: "Topic is required" }, { status: 400 });
+    if (!topic || typeof topic !== "string" || topic.trim().length === 0 || topic.length > 1000) {
+      return NextResponse.json({ error: "Valid topic is required" }, { status: 400 });
+    }
+    if (!getGeminiApiKey()) {
+      return NextResponse.json({ error: "GEMINI_API_KEY not configured" }, { status: 500 });
     }
 
-    if (!GEMINI_API_KEY) {
-      return Response.json({ error: "GEMINI_API_KEY not configured" }, { status: 500 });
+    const mode = type === "applet" ? "applet" : "mermaid";
+    const ctxStr = typeof context === "string" ? context : undefined;
+    const key = cacheKey(mode, topic, ctxStr);
+
+    const cachedRes = await queryFast<{ payload: Record<string, unknown> }>(
+      `SELECT payload FROM viz_cache WHERE key = $1 AND created_at > NOW() - INTERVAL '7 days' LIMIT 1`,
+      [key],
+      600
+    );
+    const cachedPayload = cachedRes?.rows[0]?.payload;
+    if (cachedPayload) {
+      if (stream && mode === "applet") {
+        const encoder = new TextEncoder();
+        const body = encoder.encode(
+          `data: ${JSON.stringify({ done: true, ...cachedPayload, cached: true })}\n\n`
+        );
+        return new Response(body, {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+          },
+        });
+      }
+      return NextResponse.json({ ...cachedPayload, cached: true });
     }
 
-    if (type === "applet") {
-      const prompt = `Write a complete, single-file HTML document for a visually stunning, highly interactive applet about: "${topic}". 
-      MUST RULES:
-      - Output ONLY valid HTML code. Start with <!DOCTYPE html>.
-      - Choose the BEST library for the job via CDN: 
-          - For Maps: Use Leaflet.js (include CSS/JS from unpkg or cdnjs).
-          - For Graphs: Use Chart.js.
-          - For Physics/2D simulations: Use p5.js.
-          - For 3D: Use Three.js. CRITICAL: You MUST use r128 to ensure OrbitControls works without ES modules. 
-            Include these exact library scripts in your <head>:
-            <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-            <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-            Then, write your simulation logic in a standard <script> tag. DO NOT use <script type="module"> or import statements.
-            CRITICAL FOR TEXTURES: You MUST call .setCrossOrigin('Anonymous') on your TextureLoader or the images will fail to load and the objects will be black! Example: new THREE.TextureLoader().setCrossOrigin('Anonymous').load(...)
-            CRITICAL FOR TEXTURES 2: NEVER load textures from threejs.org or jsdelivr (they block CORS or have limits). Always use raw github urls for textures: e.g. https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/...
-      - Make it highly interactive and visually premium (dark mode, vibrant colors, tooltips, hover effects).
-      - Ensure the applet fills the full window: body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; }
-      - Keep the HTML file UNDER 200 LINES. Use public APIs (e.g. fetch GeoJSON for maps) instead of hardcoding massive datasets.
-      - Ensure the code is COMPLETE and not truncated.`;
+    if (mode === "applet") {
+      const prompt = buildAppletPrompt(topic.trim(), ctxStr);
+      const codeModel = process.env.GEMINI_CODE_MODEL || GEMINI_CODE_MODEL;
+      const fastModel = process.env.GEMINI_MODEL || GEMINI_MODEL;
 
-      const data = await geminiGenerate({
+      if (stream) {
+        const encoder = new TextEncoder();
+        let closed = false;
+
+        const readable = new ReadableStream({
+          async start(controller) {
+            let accumulated = "";
+            let lastLineNotify = 0;
+
+            const safeEnqueue = (chunk: string) => {
+              if (closed || req.signal.aborted) return;
+              try {
+                controller.enqueue(encoder.encode(chunk));
+              } catch {
+                closed = true;
+              }
+            };
+
+            try {
+              for await (const delta of geminiStreamText({
+                prompt,
+                systemInstruction:
+                  "You are an expert creative developer. Output ONLY complete, runnable HTML/JS applet code with zero markdown.",
+                model: codeModel,
+                fallbackModels: [fastModel, "gemini-2.5-flash", "gemini-3.1-flash-lite"],
+                thinkingLevel: ThinkingLevel.LOW,
+                temperature: 0.5,
+                maxTokens: 6144,
+                timeoutMs: 28_000,
+              })) {
+                if (closed || req.signal.aborted) return;
+                accumulated += delta;
+                const lines = accumulated.split("\n").length;
+                if (lines - lastLineNotify >= 8) {
+                  lastLineNotify = lines;
+                  safeEnqueue(
+                    `data: ${JSON.stringify({ progress: lines, chars: accumulated.length })}\n\n`
+                  );
+                }
+              }
+
+              // Validate raw LLM output length BEFORE wrapAppletHtml injects ~1.5 KB of bootScript.
+              if (accumulated.trim().length < 120) {
+                throw new Error("Applet output was incomplete");
+              }
+
+              const { html, cdnCount, blockedCdnCount, scriptCount } = wrapAppletHtml(accumulated);
+              if (scriptCount === 0 && !/<(?:canvas|svg|div|button|input)\b/i.test(html)) {
+                throw new Error("Applet contained no runnable content");
+              }
+
+              console.log(
+                `✅ Applet streamed: ${html.length} chars, ${cdnCount} CDN(s) allowed, ${blockedCdnCount} blocked, ${scriptCount} script(s)`
+              );
+              const payload = { htmlCode: html, topic: topic.trim() };
+              scheduleVizCacheSave(key, "applet", payload);
+              safeEnqueue(`data: ${JSON.stringify({ done: true, ...payload })}\n\n`);
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            } catch (err) {
+              console.error("Applet stream error:", err);
+              safeEnqueue(
+                `data: ${JSON.stringify({ error: publicErrorMessage(err, "Applet generation failed") })}\n\n`
+              );
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            }
+          },
+          cancel() {
+            closed = true;
+          },
+        });
+
+        return new Response(readable, {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+          },
+        });
+      }
+
+      const raw = await geminiGenerateText({
         prompt,
-        systemInstruction: "You are an expert creative developer. Write beautiful, bug-free, interactive HTML/JS applets. Output ONLY HTML code, no markdown.",
-        temperature: 0.7,
-        maxTokens: 8192,
+        systemInstruction:
+          "You are an expert creative developer. Output ONLY complete, runnable HTML/JS applet code with zero markdown.",
+        model: codeModel,
+        fallbackModels: [fastModel, "gemini-2.5-flash", "gemini-3.1-flash-lite"],
+        thinkingLevel: ThinkingLevel.LOW,
+        temperature: 0.5,
+        maxTokens: 6144,
+        timeoutMs: 28_000,
       });
 
-      let rawHtml = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      
-      // Extract HTML from markdown code blocks if present
-      const match = rawHtml.match(/```(?:html)?\n([\s\S]*?)\n```/i);
-      if (match) {
-        rawHtml = match[1].trim();
-      } else {
-        rawHtml = rawHtml.replace(/```html/gi, "").replace(/```/g, "").trim();
+      if (raw.trim().length < 120) {
+        return NextResponse.json({ error: "Applet output was incomplete" }, { status: 502 });
       }
 
-      rawHtml = rawHtml.replace(/\s+integrity="[^"]*"/gi, "");
-      rawHtml = rawHtml.replace(/\s+crossorigin="[^"]*"/gi, "");
-      rawHtml = rawHtml.replace(/\s+crossorigin(?=[>\s])/gi, "");
-
-      const externalUrls: string[] = [];
-      const inlineScripts: string[] = [];
-
-      rawHtml = rawHtml.replace(/<script([^>]*)>([\s\S]*?)<\/script>/gi, (_full: string, attrs: string, content: string) => {
-        const srcMatch = attrs.match(/src\s*=\s*["']([^"']+)["']/i);
-        if (srcMatch) {
-          externalUrls.push(srcMatch[1]);
-          return "";
-        } else if (content.trim()) {
-          inlineScripts.push(content);
-          return "";
-        }
-        return "";
-      });
-
-      const encodedScripts = inlineScripts.map(s => Buffer.from(s).toString("base64"));
-
-      const bootScript = `
-<script>
-(function(){
-  window.onerror = function(msg, url, line) {
-    if (!document.getElementById('ai-error-log')) {
-      var d = document.createElement('div');
-      d.id = 'ai-error-log';
-      d.style.cssText = 'position:fixed;top:0;left:0;width:100%;background:rgba(255,0,0,0.9);color:#fff;padding:20px;font-family:monospace;z-index:99999;box-sizing:border-box;';
-      document.body.appendChild(d);
-    }
-    document.getElementById('ai-error-log').innerHTML += '<p>Error: '+msg+' (Line: '+line+')</p>';
-    return false;
-  };
-
-  var cdns = ${JSON.stringify(externalUrls)};
-  var code = ${JSON.stringify(encodedScripts)};
-
-  function loadCDN(url) {
-    return new Promise(function(resolve) {
-      var s = document.createElement('script');
-      s.src = url;
-      s.onload = resolve;
-      s.onerror = function(){ console.warn('CDN failed: '+url); resolve(); };
-      document.head.appendChild(s);
-    });
-  }
-
-  async function boot() {
-    for (var i = 0; i < cdns.length; i++) await loadCDN(cdns[i]);
-    for (var j = 0; j < code.length; j++) {
-      var s = document.createElement('script');
-      s.textContent = atob(code[j]);
-      document.body.appendChild(s);
-    }
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
-})();
-` + "</s" + "cript>";
-
-
-      // Inject boot loader before </body>
-      if (rawHtml.includes("</body>")) {
-        rawHtml = rawHtml.replace("</body>", bootScript + "\n</body>");
-      } else {
-        rawHtml += bootScript;
-      }
-
-      console.log(`✅ Applet generated: ${rawHtml.length} chars, ${externalUrls.length} CDN(s), ${inlineScripts.length} inline script(s)`);
-      return NextResponse.json({ htmlCode: rawHtml, topic });
+      const { html, cdnCount, blockedCdnCount, scriptCount } = wrapAppletHtml(raw);
+      console.log(
+        `✅ Applet generated: ${html.length} chars, ${cdnCount} CDN(s) allowed, ${blockedCdnCount} blocked, ${scriptCount} script(s)`
+      );
+      const payload = { htmlCode: html, topic: topic.trim() };
+      scheduleVizCacheSave(key, "applet", payload);
+      return NextResponse.json(payload);
     }
 
-    const prompt = context
-      ? `Generate a Mermaid.js diagram for: "${topic}"\n\nAdditional context: ${context}`
-      : `Generate a Mermaid.js diagram for: "${topic}"`;
+    const prompt = ctxStr
+      ? `Generate a Mermaid.js diagram for: "${topic.trim()}"\n\nAdditional context: ${ctxStr.slice(0, 1500)}`
+      : `Generate a Mermaid.js diagram for: "${topic.trim()}"`;
 
-    const data = await geminiGenerate({
+    const rawText = await geminiGenerateText({
       prompt,
       systemInstruction: VISUALIZATION_SYSTEM_PROMPT,
-      temperature: 0.3,
+      model: process.env.GEMINI_MODEL || GEMINI_MODEL,
+      thinkingLevel: ThinkingLevel.LOW,
+      temperature: 0.2,
       maxTokens: 1024,
+      timeoutMs: 22_000,
     });
 
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    const mermaidCode = rawText
-      .replace(/```mermaid\n?/g, "")
-      .replace(/```\n?/g, "")
-      .trim();
+    const mermaid = sanitizeMermaidCode(rawText);
+    if (!isPlausibleMermaidSyntax(mermaid)) {
+      return NextResponse.json(
+        { error: "Generated diagram syntax was invalid" },
+        { status: 502 }
+      );
+    }
 
-    return Response.json({ mermaid: mermaidCode, topic });
+    const payload = { mermaid, topic: topic.trim() };
+    scheduleVizCacheSave(key, "mermaid", payload);
+
+    return NextResponse.json(payload);
   } catch (error: unknown) {
     console.error("Visualize API error:", error);
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return Response.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: publicErrorMessage(error, "Visualization generation failed") },
+      { status: 500 }
+    );
   }
 }

@@ -1,77 +1,276 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import { sanitizeMermaidCode } from "@/lib/mermaidSanitize";
 
 interface MermaidRendererProps {
   code: string;
   className?: string;
 }
 
+type MermaidModule = (typeof import("mermaid"))["default"];
+let mermaidPromise: Promise<MermaidModule> | null = null;
+
+function getInitializedMermaid(): Promise<MermaidModule> {
+  if (!mermaidPromise) {
+    mermaidPromise = import("mermaid").then((mod) => {
+      const mermaid = mod.default;
+      mermaid.initialize({
+        startOnLoad: false,
+        suppressErrorRendering: true,
+        theme: "default",
+        themeVariables: {
+          primaryColor: "#ede9fe",
+          primaryTextColor: "#4f46e5",
+          primaryBorderColor: "#a78bfa",
+          lineColor: "#8b5cf6",
+          secondaryColor: "#f0fdf4",
+          tertiaryColor: "#e0f2fe",
+          fontFamily: "Inter, system-ui, sans-serif",
+          fontSize: "14px",
+        },
+        flowchart: { useMaxWidth: false, htmlLabels: false, curve: "basis" },
+        securityLevel: "strict",
+      });
+      return mermaid;
+    });
+  }
+  return mermaidPromise;
+}
+
 export default function MermaidRenderer({ code, className = "" }: MermaidRendererProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const svgHostRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [rendered, setRendered] = useState(false);
 
+  const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+
+  const resetView = useCallback(() => {
+    setView({ scale: 1, x: 0, y: 0 });
+  }, []);
+
+  const fitView = useCallback(() => {
+    const vp = viewportRef.current;
+    const svg = svgHostRef.current?.querySelector("svg");
+    if (!vp || !svg) {
+      resetView();
+      return;
+    }
+    const vpRect = vp.getBoundingClientRect();
+    const vb = svg.viewBox?.baseVal;
+    setView((curr) => {
+      const svgW = (vb && vb.width) || svg.getBoundingClientRect().width / curr.scale || 600;
+      const svgH = (vb && vb.height) || svg.getBoundingClientRect().height / curr.scale || 400;
+      const nextScale = Math.min(
+        2.2,
+        Math.max(0.4, Math.min((vpRect.width - 48) / svgW, (vpRect.height - 48) / svgH))
+      );
+      return { scale: Number(nextScale.toFixed(2)), x: 0, y: 0 };
+    });
+  }, [resetView]);
+
   useEffect(() => {
-    if (!code || !containerRef.current) return;
+    if (!code || !svgHostRef.current) return;
 
     let cancelled = false;
+    const id = `mermaid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     async function render() {
+      const cleanCode = sanitizeMermaidCode(code);
       try {
-        const mermaid = (await import("mermaid")).default;
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: "default",
-          themeVariables: {
-            primaryColor: "#ede9fe",
-            primaryTextColor: "#4f46e5",
-            primaryBorderColor: "#a78bfa",
-            lineColor: "#8b5cf6",
-            secondaryColor: "#f0fdf4",
-            tertiaryColor: "#e0f2fe",
-            fontFamily: "Inter, system-ui, sans-serif",
-            fontSize: "14px",
-          },
-          flowchart: { useMaxWidth: true, htmlLabels: true, curve: "basis" },
-          securityLevel: "loose",
-        });
-
-        const id = `mermaid-${Date.now()}`;
-        const { svg } = await mermaid.render(id, code);
-
-        if (!cancelled && containerRef.current) {
-          containerRef.current.innerHTML = svg;
+        const mermaid = await getInitializedMermaid();
+        const { svg } = await mermaid.render(id, cleanCode);
+        if (!cancelled && svgHostRef.current) {
+          svgHostRef.current.innerHTML = svg;
+          const svgEl = svgHostRef.current.querySelector("svg");
+          let initialScale = 1;
+          if (svgEl) {
+            svgEl.style.maxWidth = "none";
+            svgEl.style.height = "auto";
+            const vpRect = viewportRef.current?.getBoundingClientRect();
+            const vb = svgEl.viewBox?.baseVal;
+            const svgW = (vb && vb.width) || svgEl.getBoundingClientRect().width || 0;
+            const svgH = (vb && vb.height) || svgEl.getBoundingClientRect().height || 0;
+            if (vpRect && svgW > 0 && svgH > 0) {
+              const fit = Math.min((vpRect.width - 48) / svgW, (vpRect.height - 48) / svgH);
+              if (fit < 1) {
+                initialScale = Math.max(0.45, Number(fit.toFixed(2)));
+              }
+            }
+          }
           setRendered(true);
           setError(null);
+          setView({ scale: initialScale, x: 0, y: 0 });
         }
       } catch (err) {
         if (!cancelled) {
-          console.error("Mermaid render error:", err);
-          setError("Could not render diagram");
+          console.warn("Mermaid syntax issue:", err instanceof Error ? err.message : err);
+          if (svgHostRef.current) svgHostRef.current.innerHTML = "";
+          setError("Could not render diagram — invalid Mermaid syntax returned");
           setRendered(false);
         }
+      } finally {
+        // Remove only THIS render call's temporary node from document.body.
+        const tempWrapper = document.getElementById(`d${id}`);
+        if (tempWrapper?.parentElement === document.body) tempWrapper.remove();
+        const tempSvg = document.getElementById(id);
+        if (tempSvg?.parentElement === document.body) tempSvg.remove();
       }
     }
 
-    render();
-    return () => { cancelled = true; };
+    void render();
+    return () => {
+      cancelled = true;
+    };
   }, [code]);
 
-  if (error) {
-    return (
-      <div className={`flex items-center justify-center p-6 rounded-xl ${className}`}
-        style={{ background: "rgba(239,68,68,0.05)", border: "1px solid rgba(239,68,68,0.15)" }}>
-        <p className="text-sm" style={{ color: "#ef4444" }}>{error}</p>
-      </div>
-    );
-  }
+  // Cursor-centered mouse wheel zoom (viewport stays mounted across error states).
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = vp.getBoundingClientRect();
+      const cursorX = e.clientX - rect.left - rect.width / 2;
+      const cursorY = e.clientY - rect.top - rect.height / 2;
+
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      setView((curr) => {
+        const nextScale = Math.min(3.5, Math.max(0.3, Number((curr.scale * factor).toFixed(3))));
+        const ratio = nextScale / curr.scale;
+        return {
+          scale: nextScale,
+          x: cursorX - (cursorX - curr.x) * ratio,
+          y: cursorY - (cursorY - curr.y) * ratio,
+        };
+      });
+    };
+
+    vp.addEventListener("wheel", handleWheel, { passive: false });
+    return () => vp.removeEventListener("wheel", handleWheel);
+  }, []);
 
   return (
     <div
-      ref={containerRef}
-      className={`flex items-center justify-center transition-opacity duration-300 ${rendered ? "opacity-100" : "opacity-0"} ${className}`}
-      style={{ minHeight: 120 }}
-    />
+      ref={viewportRef}
+      onDoubleClick={resetView}
+      onPointerDown={(e) => {
+        if (error || e.button !== 0) return;
+        if ((e.target as HTMLElement).closest("button")) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setIsDragging(true);
+        dragStartRef.current = { x: e.clientX, y: e.clientY, panX: view.x, panY: view.y };
+      }}
+      onPointerMove={(e) => {
+        if (!dragStartRef.current) return;
+        const dx = e.clientX - dragStartRef.current.x;
+        const dy = e.clientY - dragStartRef.current.y;
+        const baseX = dragStartRef.current.panX;
+        const baseY = dragStartRef.current.panY;
+        setView((curr) => ({ ...curr, x: baseX + dx, y: baseY + dy }));
+      }}
+      onPointerUp={(e) => {
+        if (dragStartRef.current) {
+          dragStartRef.current = null;
+          setIsDragging(false);
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }
+      }}
+      onPointerCancel={() => {
+        dragStartRef.current = null;
+        setIsDragging(false);
+      }}
+      className={`relative w-full h-full min-h-[460px] overflow-hidden select-none rounded-2xl flex items-center justify-center ${
+        error ? "" : isDragging ? "cursor-grabbing" : "cursor-grab"
+      } ${className}`}
+      title="Scroll wheel to zoom toward cursor • Drag to pan • Double-click to reset"
+    >
+      {/* Floating Zoom & Pan Toolbar */}
+      {!error && (
+        <div
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute top-3 right-3 z-20 flex items-center gap-1 bg-white/90 backdrop-blur-md border border-slate-200/80 shadow-sm rounded-xl px-2 py-1 text-slate-700"
+        >
+          <button
+            type="button"
+            onClick={() =>
+              setView((v) => ({ ...v, scale: Math.max(0.3, Number((v.scale - 0.2).toFixed(2))) }))
+            }
+            className="p-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            title="Zoom out"
+            aria-label="Zoom out"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <span className="text-[11px] font-bold tabular-nums min-w-[42px] text-center">
+            {Math.round(view.scale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              setView((v) => ({ ...v, scale: Math.min(3.5, Number((v.scale + 0.2).toFixed(2))) }))
+            }
+            className="p-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            title="Zoom in"
+            aria-label="Zoom in"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <div className="w-[1px] h-4 bg-slate-200 mx-0.5" />
+          <button
+            type="button"
+            onClick={fitView}
+            className="p-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            title="Fit diagram to view"
+            aria-label="Fit diagram"
+          >
+            {view.scale < 1 ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={resetView}
+            className="p-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            title="Reset zoom and position"
+            aria-label="Reset view"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Always keep svgHostRef mounted so subsequent valid diagrams recover cleanly after an error. */}
+      <div
+        ref={svgHostRef}
+        style={{
+          transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+          transformOrigin: "center center",
+          transition: isDragging ? "none" : "transform 80ms ease-out",
+        }}
+        className={`flex items-center justify-center transition-opacity duration-200 ${
+          rendered && !error ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+      />
+
+      {error && (
+        <div
+          className="absolute inset-0 z-10 w-full flex flex-col items-center justify-center p-6 rounded-2xl gap-3"
+          style={{ background: "rgba(239,68,68,0.05)", border: "1px solid rgba(239,68,68,0.18)" }}
+        >
+          <p className="text-sm font-semibold text-rose-600">{error}</p>
+          <pre className="w-full max-w-2xl max-h-48 overflow-auto text-[11px] bg-white/90 text-slate-600 p-3 rounded-xl border border-rose-200 font-mono select-text">
+            {code}
+          </pre>
+        </div>
+      )}
+    </div>
   );
 }
