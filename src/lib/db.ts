@@ -66,6 +66,10 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_owner_updated ON sessions (owner_id, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions (updated_at DESC)`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS thumbnail TEXT`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS share_token TEXT`,
+  `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS shared_at TIMESTAMPTZ`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_share_token ON sessions (share_token) WHERE share_token IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS uploads (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL,

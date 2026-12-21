@@ -6,10 +6,9 @@ import {
   AlertTriangle,
   ArrowUpRight,
   ChevronRight,
-  Layers,
+  Link2,
   Loader2,
   RefreshCw,
-  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -23,16 +22,8 @@ interface SessionSummary {
   messageCount: number;
   updatedAt: string;
   viewMode: string | null;
-}
-
-interface Flashcard {
-  id: string;
-  front: string;
-  back: string;
-  topic: string;
-  intervalDays: number;
-  repetitions: number;
-  dueAt: string;
+  thumbnail?: string | null;
+  shareToken?: string | null;
 }
 
 interface LearnerProfile {
@@ -67,11 +58,6 @@ export default function DashboardPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [dueCards, setDueCards] = useState<Flashcard[]>([]);
-  const [allCardCount, setAllCardCount] = useState(0);
-  const [flipped, setFlipped] = useState(false);
-  const [reviewBusy, setReviewBusy] = useState(false);
-
   const [profile, setProfile] = useState<LearnerProfile>({
     preferredStyle: "visual",
     masteredConcepts: [],
@@ -84,9 +70,8 @@ export default function DashboardPage() {
       const currentUser = await ensureAuthSession();
       setUser(currentUser);
 
-      const [sessRes, cardsRes, memRes] = await Promise.all([
+      const [sessRes, memRes] = await Promise.all([
         authFetch("/api/sessions?limit=20", { signal }),
-        authFetch("/api/flashcards", { signal }),
         authFetch("/api/memory", { signal }),
       ]);
 
@@ -99,15 +84,6 @@ export default function DashboardPage() {
       };
       setSessions(sessJson.sessions ?? []);
       setNextCursor(sessJson.nextCursor ?? null);
-
-      if (cardsRes.ok) {
-        const cardsJson = (await cardsRes.json()) as { cards?: Flashcard[] };
-        const all = cardsJson.cards ?? [];
-        setAllCardCount(all.length);
-        const nowMs = Date.now();
-        setDueCards(all.filter((c) => new Date(c.dueAt).getTime() <= nowMs));
-        setFlipped(false);
-      }
 
       if (memRes.ok) {
         const memJson = (await memRes.json()) as { profile?: Partial<LearnerProfile> };
@@ -170,37 +146,6 @@ export default function DashboardPage() {
     }
   };
 
-  const activeCard = dueCards[0] ?? null;
-
-  const submitReview = async (quality: 0 | 3 | 4 | 5) => {
-    if (!activeCard || reviewBusy) return;
-    setReviewBusy(true);
-    try {
-      const res = await authFetch("/api/flashcards", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: activeCard.id, quality }),
-      });
-      if (!res.ok) return;
-      setDueCards((curr) => {
-        const rest = curr.slice(1);
-        return quality === 0 ? [...rest, activeCard] : rest;
-      });
-      setFlipped(false);
-    } finally {
-      setReviewBusy(false);
-    }
-  };
-
-  const deleteCard = async (id: string) => {
-    setDueCards((curr) => curr.filter((c) => c.id !== id));
-    setAllCardCount((n) => Math.max(0, n - 1));
-    setFlipped(false);
-    await authFetch(`/api/flashcards?id=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(
-      () => {}
-    );
-  };
-
   const updateStyle = async (style: LearnerProfile["preferredStyle"]) => {
     setProfile((p) => ({ ...p, preferredStyle: style }));
     await authFetch("/api/memory", {
@@ -222,6 +167,8 @@ export default function DashboardPage() {
   const totalSessions = sessions?.length ?? 0;
   const totalMessages = sessions?.reduce((sum, s) => sum + s.messageCount, 0) ?? 0;
   const avgMessages = totalSessions ? Math.round(totalMessages / totalSessions) : 0;
+  const boardPreviewCount = sessions?.filter((s) => Boolean(s.thumbnail)).length ?? 0;
+  const sharedCount = sessions?.filter((s) => Boolean(s.shareToken)).length ?? 0;
   const displayName = user && !user.guest ? user.name : null;
 
   return (
@@ -237,7 +184,7 @@ export default function DashboardPage() {
               </h1>
               <p className="text-sm text-slate-500 mt-1">
                 {totalSessions} saved session{totalSessions === 1 ? "" : "s"} · {totalMessages}{" "}
-                messages · {dueCards.length} flashcard{dueCards.length === 1 ? "" : "s"} due
+                messages · {boardPreviewCount} board preview{boardPreviewCount === 1 ? "" : "s"}
               </p>
             </div>
             <Link
@@ -272,10 +219,10 @@ export default function DashboardPage() {
               { label: "Messages", value: String(totalMessages), sub: "across rooms" },
               { label: "Avg depth", value: String(avgMessages), sub: "msgs / session" },
               {
-                label: "Due cards",
-                value: String(dueCards.length),
-                sub: `${allCardCount} total`,
-                accent: dueCards.length > 0,
+                label: "Shared",
+                value: String(sharedCount),
+                sub: `${boardPreviewCount} with boards`,
+                accent: sharedCount > 0,
               },
             ].map((item) => (
               <div key={item.label} className="bg-white px-6 py-5">
@@ -335,23 +282,42 @@ export default function DashboardPage() {
                       >
                         <Link
                           href={rejoinUrl}
-                          className="flex-1 min-w-0 flex items-center justify-between gap-4 no-underline"
+                          className="flex-1 min-w-0 flex items-center gap-4 no-underline"
                         >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2.5">
+                          <div className="hidden sm:flex w-20 h-[50px] shrink-0 rounded-lg border border-slate-200/80 bg-slate-50 overflow-hidden items-center justify-center">
+                            {s.thumbnail && /^data:image\/(jpeg|png|webp);base64,/i.test(s.thumbnail) ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={s.thumbnail}
+                                alt=""
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <span className="text-[10px] font-mono uppercase tracking-wide text-slate-400">
+                                {(s.viewMode || "board").slice(0, 5)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
                               <span className="text-[14px] font-semibold text-slate-950 truncate">
                                 {s.topic}
                               </span>
                               <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[10px] font-mono uppercase tracking-wide text-slate-600 shrink-0">
-                                {s.viewMode || "mermaid"}
+                                {s.viewMode || "teach"}
                               </span>
+                              {s.shareToken && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-indigo-50 text-[10px] font-semibold text-indigo-700 shrink-0">
+                                  <Link2 className="w-2.5 h-2.5" /> Shared
+                                </span>
+                              )}
                             </div>
                             <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
                               <span>{formatRelative(s.updatedAt)}</span>
                               <span className="text-slate-300">·</span>
                               <span className="tabular-nums">{s.messageCount} messages</span>
-                              <span className="text-slate-300 hidden sm:inline">·</span>
-                              <span className="font-mono text-[11px] text-slate-400 truncate hidden sm:inline">
+                              <span className="text-slate-300 hidden md:inline">·</span>
+                              <span className="font-mono text-[11px] text-slate-400 truncate hidden md:inline">
                                 {s.room}
                               </span>
                             </div>
@@ -360,6 +326,16 @@ export default function DashboardPage() {
                             Resume <ArrowUpRight className="w-3.5 h-3.5" />
                           </span>
                         </Link>
+                        {s.shareToken && (
+                          <Link
+                            href={`/share/${encodeURIComponent(s.shareToken)}`}
+                            className="p-2 rounded-lg text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 transition-colors shrink-0"
+                            aria-label={`Open shared view for ${s.topic}`}
+                            title="Open read-only share link"
+                          >
+                            <Link2 className="w-4 h-4" />
+                          </Link>
+                        )}
                         <button
                           type="button"
                           onClick={() => void deleteSession(s.room)}
@@ -391,84 +367,6 @@ export default function DashboardPage() {
 
             {/* Right rail */}
             <div className="space-y-5">
-              <section
-                id="flashcards"
-                className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Layers className="w-4 h-4 text-slate-900" strokeWidth={1.75} />
-                    <h2 className="text-sm font-semibold text-slate-950">Flashcard deck</h2>
-                  </div>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    {dueCards.length}/{allCardCount} due
-                  </span>
-                </div>
-
-                {activeCard ? (
-                  <div className="space-y-3">
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setFlipped((f) => !f)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setFlipped((f) => !f);
-                        }
-                      }}
-                      className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 hover:border-slate-300 transition-colors cursor-pointer min-h-[124px] flex flex-col justify-between"
-                    >
-                      <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                        <span>{flipped ? "Answer" : "Prompt"}</span>
-                        <span className="truncate max-w-[140px]">{activeCard.topic}</span>
-                      </div>
-                      <p className="text-[13.5px] font-medium text-slate-900 my-2.5 whitespace-pre-wrap">
-                        {flipped ? activeCard.back : activeCard.front}
-                      </p>
-                      <span className="text-[11px] font-medium text-slate-500 inline-flex items-center gap-1">
-                        <RotateCcw className="w-3 h-3" /> Flip card
-                      </span>
-                    </div>
-
-                    {flipped ? (
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {[
-                          { q: 0 as const, label: "Again", cls: "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100" },
-                          { q: 3 as const, label: "Hard", cls: "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100" },
-                          { q: 4 as const, label: "Good", cls: "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100" },
-                          { q: 5 as const, label: "Easy", cls: "border-slate-300 bg-slate-950 text-white hover:bg-slate-800" },
-                        ].map((btn) => (
-                          <button
-                            key={btn.label}
-                            type="button"
-                            disabled={reviewBusy}
-                            onClick={() => void submitReview(btn.q)}
-                            className={`py-2 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 ${btn.cls}`}
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void deleteCard(activeCard.id)}
-                        className="text-[11px] text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        Remove card
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-[12.5px] text-slate-500 leading-relaxed">
-                    {allCardCount === 0
-                      ? "Save cards from quizzes, voice chat, or Notes during a session to build your SM-2 review queue."
-                      : "All due cards reviewed. Check back as intervals mature."}
-                  </p>
-                )}
-              </section>
-
               <section className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-950">Teaching style</h2>

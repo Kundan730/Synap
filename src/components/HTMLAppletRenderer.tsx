@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { RotateCcw } from "lucide-react";
 
 function stripAppletFences(raw: string): string {
   const trimmed = raw.trim();
@@ -29,6 +30,7 @@ export default function HTMLAppletRenderer({
 }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const onErrorRef = useRef(onRuntimeError);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     onErrorRef.current = onRuntimeError;
@@ -71,9 +73,19 @@ export default function HTMLAppletRenderer({
   return (
     <div
       style={{ width: "100%", height: "100%", minHeight: "500px", position: "relative" }}
-      className="rounded-[24px] overflow-hidden shadow-sm border border-slate-200 bg-black"
+      className="group rounded-[24px] overflow-hidden shadow-sm border border-slate-200 bg-black"
     >
+      <button
+        type="button"
+        onClick={() => setReloadNonce((n) => n + 1)}
+        title="Reset simulation"
+        aria-label="Reset simulation"
+        className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity absolute top-3 right-3 z-10 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 text-white text-[11px] font-semibold backdrop-blur-md border border-white/15 cursor-pointer"
+      >
+        <RotateCcw className="w-3 h-3" /> Reset
+      </button>
       <iframe
+        key={reloadNonce}
         ref={iframeRef}
         srcDoc={cleanHtml}
         sandbox="allow-scripts"

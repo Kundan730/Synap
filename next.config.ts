@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactCompiler: true,
   poweredByHeader: false,
-  serverExternalPackages: ["pdf-parse", "mongodb"],
+  serverExternalPackages: ["pdf-parse"],
   experimental: {
     optimizePackageImports: [
       "lucide-react",

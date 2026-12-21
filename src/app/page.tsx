@@ -19,22 +19,22 @@ const CAPABILITIES = [
   {
     icon: Mic,
     title: "Low-latency voice tutoring",
-    desc: "Speak naturally with interruption support and live transcripts—no push-to-talk box or slow turn queues.",
+    desc: "Speak naturally with interruption support and live transcripts, or toggle Push-to-Talk (Space) to cut speaker echo.",
   },
   {
     icon: Monitor,
-    title: "Direct screen & camera vision",
-    desc: "Share your editor, textbook, or sketch directly at 1 FPS so the tutor responds to what you are actually looking at.",
+    title: "Study-focused screen & camera",
+    desc: "Share your screen or webcam directly. Study Notes mode reads paper, math, and diagrams without guessing portraits.",
   },
   {
     icon: Code2,
     title: "Live split code editor",
-    desc: "Edit runnable React, HTML, JavaScript, or TypeScript on the left and inspect the live rendered output on the right.",
+    desc: "Edit runnable React, Vue, HTML, JS, or TS with live preview, runtime error detection, and automatic AI fixes.",
   },
   {
     icon: PenTool,
-    title: "Visual whiteboard modes",
-    desc: "Mermaid diagrams, Desmos plots, GeoGebra geometry, Manim math videos, interactive simulations, and freehand drawing.",
+    title: "Plain board & visual modes",
+    desc: "Watch Synap draw step-by-step with a live cursor across multi-topic chapters, plus diagrams, graphs, GeoGebra, sims, Manim, and YouTube.",
   },
   {
     icon: FileSearch,
@@ -43,8 +43,8 @@ const CAPABILITIES = [
   },
   {
     icon: Layers,
-    title: "Spaced repetition & recall",
-    desc: "Turn quizzes and session notes into SM-2 flashcards, track weak spots, and monitor retention over time.",
+    title: "Study cards, PDF & sharing",
+    desc: "Export multi-page board PDFs with KaTeX math, download visual study card PNGs, or share a read-only session link.",
   },
 ];
 
@@ -67,7 +67,7 @@ const WORKFLOW = [
   {
     num: "04",
     title: "Keep what you learned",
-    desc: "Sessions save automatically to Postgres. Export notes as Markdown/PDF or review due flashcards later.",
+    desc: "Sessions auto-save with board thumbnails. Export Markdown/PDF, download a study card PNG, or share a read-only link.",
   },
 ];
 
@@ -90,7 +90,7 @@ const COMPARISON = [
   {
     label: "Retention",
     passive: "Closing the tab and forgetting key details a week later.",
-    synap: "Auto-saved rooms, study pack exports, and SM-2 flashcard reviews.",
+    synap: "Auto-saved rooms, board thumbnails, PDF/PNG study cards, and share links.",
   },
 ];
 
@@ -100,7 +100,7 @@ export default function LandingPage() {
       <Navbar />
 
       {/* Hero */}
-      <section className="pt-[128px] pb-20 md:pt-[156px] md:pb-24 border-b border-slate-200/70">
+      <section className="pt-[108px] pb-16 md:pt-[124px] md:pb-20 border-b border-slate-200/70">
         <div className="container">
           <div className="max-w-3xl mx-auto text-center">
             <motion.h1
@@ -143,7 +143,7 @@ export default function LandingPage() {
                 className="inline-flex items-center gap-2 h-11 px-6 rounded-full bg-slate-950 hover:bg-slate-800 text-white text-[14px] font-medium no-underline transition-colors"
                 style={{ backgroundImage: "var(--gradient-primary)" }}
               >
-                Start a session
+                Start session
                 <ArrowRight className="w-4 h-4" />
               </Link>
               <a
@@ -160,7 +160,7 @@ export default function LandingPage() {
             initial={{ opacity: 0, y: 24 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.22, duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
-            className="mt-14 max-w-[1080px] mx-auto"
+            className="mt-10 max-w-[1080px] mx-auto"
           >
             <WorkspacePreview />
           </motion.div>
@@ -253,8 +253,8 @@ export default function LandingPage() {
                 Try a live session on whatever you are studying today.
               </h2>
               <p className="mt-3 text-[15px] text-slate-400 leading-relaxed">
-                Start immediately as a guest, or create an account to keep your history and
-                flashcards synced.
+                Start immediately as a guest, or create an account to keep your board history,
+                visual study cards, and share links synced.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3 shrink-0">

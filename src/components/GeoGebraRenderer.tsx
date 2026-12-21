@@ -72,14 +72,20 @@ function normalizeGeoGebraCommand(rawCmd: string): string {
 export default function GeoGebraRenderer({
   commands,
   appName = "geometry",
+  onCommandError,
 }: {
   commands: string[];
   appName?: "graphing" | "geometry" | "3d" | "classic" | "scientific";
+  onCommandError?: (failedCommands: string[]) => void;
 }) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<GeoGebraApi | null>(null);
   const mountedAppRef = useRef<string | null>(null);
+  const onCommandErrorRef = useRef(onCommandError);
+  useEffect(() => {
+    onCommandErrorRef.current = onCommandError;
+  }, [onCommandError]);
   const reactId = useId().replace(/:/g, "");
   const containerId = `ggb-${reactId}`;
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
@@ -97,14 +103,20 @@ export default function GeoGebraRenderer({
       } catch {
         // ignore if unsupported
       }
+      const failed: string[] = [];
       for (const rawCmd of commands) {
         const cmd = normalizeGeoGebraCommand(rawCmd);
         if (!cmd) continue;
         try {
-          api.evalCommand(cmd);
+          const ok = api.evalCommand(cmd);
+          if (ok === false) failed.push(cmd);
         } catch (e) {
+          failed.push(cmd);
           console.warn("GeoGebra command failed:", cmd, e);
         }
+      }
+      if (failed.length > 0) {
+        onCommandErrorRef.current?.(failed.slice(0, 6));
       }
     };
 

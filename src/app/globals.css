@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
 @plugin "@tailwindcss/typography";
 
 /* ===== DESIGN TOKENS ===== */
@@ -362,5 +363,85 @@ textarea:-webkit-autofill {
   }
   .section-lg {
     padding: 80px 0;
+  }
+}
+
+/* AI Cursor ripple + whiteboard helpers */
+@keyframes synap-cursor-ripple-kf {
+  0% {
+    transform: translate(-50%, -50%) scale(0.35);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.1);
+    opacity: 0;
+  }
+}
+
+.synap-cursor-ripple-active {
+  animation: synap-cursor-ripple-kf 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes synap-progress-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.synap-progress-bar {
+  animation: synap-progress-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.font-hand {
+  font-family: var(--font-hand), "Kalam", "Segoe Print", "Bradley Hand", cursive;
+}
+
+.teach-bg-plain {
+  background-color: #ffffff;
+}
+
+.teach-bg-dots {
+  background-color: #fcfcfd;
+  background-image: radial-gradient(#cbd5e1 1.15px, transparent 1.15px);
+  background-size: 24px 24px;
+}
+
+.teach-bg-grid {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(to right, #e2e8f080 1px, transparent 1px),
+    linear-gradient(to bottom, #e2e8f080 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.teach-bg-lined {
+  background-color: #fffdf7;
+  background-image: linear-gradient(to bottom, transparent 31px, #cbd5e170 32px);
+  background-size: 100% 32px;
+}
+
+.teach-bg-chalkboard {
+  background-color: #0f172a;
+  background-image:
+    radial-gradient(circle at 20% 25%, rgba(99, 102, 241, 0.08), transparent 45%),
+    radial-gradient(circle at 80% 75%, rgba(16, 185, 129, 0.06), transparent 45%);
+}
+
+.katex-display {
+  margin: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .synap-cursor-ripple-active {
+    animation: none;
+    opacity: 0;
+  }
+  .synap-progress-bar {
+    animation: none;
+    width: 100%;
+    transform: none;
   }
 }

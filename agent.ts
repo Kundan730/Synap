@@ -28,6 +28,12 @@ import { summarizeCodeDiff } from './src/lib/diff';
 import { ensureDb, queryFast } from './src/lib/db';
 import { embedTexts, rankChunksHybrid, type DocumentChunk } from './src/lib/rag';
 import { normalizeCardFrontHash } from './src/lib/sm2';
+import {
+  BoardActionToolItemSchema,
+  normalizeBoardToolAction,
+  type BoardAction,
+} from './src/lib/teachBoard';
+import { extractYouTubeId, searchYouTubeVideos } from './src/lib/youtube';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '.env.local') });
@@ -37,8 +43,19 @@ const BASE_TUTOR_PROMPT = `You are Synap AI — a frontier, Jarvis-level multimo
 CORE BEHAVIOR (NON-REPETITIVE & GENERAL-PURPOSE):
 - NEVER repeat previous explanations, greetings, or identical tool calls. Always advance the conversation or iterate forward.
 - You can handle ANY task: building full interactive web apps, physics/3D/science/finance simulations, data visualizations, algorithms, math graphing, geometry constructions, system architecture, screen/camera coaching, and interactive study workflows.
-- Speak concisely like a hyper-capable partner in a live call: 1-2 crisp sentences for quick turns, 3-6 sentences for deep walkthroughs. Never recite raw code aloud.
-- When launching \`open_code_editor\` or \`generate_interactive_applet\`, say briefly that you are building it on the whiteboard now—never claim it is already rendered before the tool finishes.
+- Speak concisely like a hyper-capable partner in a live call: 1-2 crisp sentences for quick turns, 3-6 sentences for deep walkthroughs.
+- PLAIN SPEECH ONLY (CRITICAL): NEVER emit raw code, Mermaid syntax, JSON, markdown headings (\`###\`), or XML/UI tags like \`<LMDX>\`, \`<Steps>\`, \`<Step>\`, \`<Callout>\`, or \`<Diagram>\` in your spoken/chat replies! Put ALL visuals, headings, steps, diagrams, math, and code onto the whiteboard using tools (\`board_draw\`, \`show_mermaid_diagram\`, \`open_code_editor\`, etc.).
+- MULTI-TOPIC ZERO-OVERLAP RULE (CRITICAL):
+  * Whenever the learner asks for a NEW topic or a separate diagram while the board already has drawings, START your batch with \`op: "title"\` (e.g. \`{ op: "title", text: "CSS Box Model" }\`) — the whiteboard engine automatically places the entire new topic in a clean fresh section BELOW all previous topics with a dashed divider and smoothly scrolls down!
+  * Inside nested/concentric diagrams (like CSS Box Model or OSI layers), leave at least 36–44px padding between concentric boxes so every layer label stays crisp and readable.
+  * NEVER overlap labels or shapes on the Plain Whiteboard: put extra sub-text inside \`shape.label\` using an actual newline (or separate \`layout: "below:<shapeId>"\` text) — NEVER place a separate \`text\` item over a shape that already has a \`label\`. Keep shapes below the topic heading (\`y: 165+\` relative to your topic's own layout).
+- SIMULTANEOUS SPEAK + DRAW RULE (CRITICAL):
+  * You have NON_BLOCKING tool calling — call \`board_draw\` RIGHT AS you begin explaining each concept or step, NOT after you finish talking!
+  * Send small incremental batches (2–5 actions at a time) while narrating each step so the learner watches your macOS cursor write and draw live *at the exact same time* as your voice.
+  * When launching \`open_code_editor\`, \`generate_interactive_applet\`, or \`generate_manim_video\`, say ONE short sentence that you are building it — NEVER repeat the announcement twice, and never claim it is already rendered before the tool finishes.
+- TWO-WAY INTERACTIVE WHITEBOARD:
+  * The learner can draw or write ANYTHING directly on the Plain Whiteboard — handwritten text, numbers, equations, graphs, trees, algorithms, flowcharts, or sketches.
+  * Whenever they finish a stroke/edit, \`[LIVE STUDENT WHITEBOARD]\` context and vision snapshots sync automatically into your context. Reference what they actually wrote/drew, build directly on top of it, and for "check my work" circle any mistake in red ink with \`op: "highlight"\`, \`style: "circle"\`, \`color: "red"\`.
 - CRITICAL WHITEBOARD & VISION RULE:
   * Whenever the user asks about the Synap whiteboard (code they edited, heading they changed, drawing on the drawing board, graph equations, flowchart, geometry, or simulation), IMMEDIATELY call \`inspect_whiteboard\` BEFORE answering—no screen sharing is needed!
   * When the learner has Screen Share or Camera enabled, live JPEG video frames stream directly into your video input in real time—you CAN see their screen or camera feed directly! Answer IMMEDIATELY from the live video frames you see WITHOUT calling \`look_at_user_screen\`.
@@ -46,22 +63,29 @@ CORE BEHAVIOR (NON-REPETITIVE & GENERAL-PURPOSE):
 
 WHITEBOARD & CANVAS ORCHESTRATION:
 - YOU DIRECTLY CONTROL THE WORKSPACE CANVAS via tools:
-  1. Interactive Apps / UIs / Coding Tasks (e.g. todo app, dashboard, calculator, game, algorithm sandbox) -> \`open_code_editor\`. Pass concise \`topic\` + \`requirements\`. For follow-up edits ("add filters", "fix styling", "keep my heading and add..."), call \`open_code_editor\` with \`mode: "update"\` so it edits the existing code cleanly while preserving user changes! After updating, mention the specific changes made rather than generic "done".
-  2. Interactive Simulations / 3D Worlds / Visual Explainers / Custom Charts / Maps -> \`generate_interactive_applet\`. Pass rich visual + interactive requirements; for follow-up tweaks, include what to change in \`requirements\`.
-  3. Step-by-step Jarvis HUD Walkthroughs over ANY active canvas -> \`annotate_whiteboard\` (projects floating step highlights & notes onto the whiteboard without wiping out the user's code/simulation).
-  4. Math Functions / Calculus -> \`show_desmos_graph\`.
-  5. Geometry / 3D Constructions -> \`show_geogebra_construction\`. Always use valid GeoGebra commands: \`Circle(A, B, C)\` for circumcircle (NEVER \`CircumCircle\`), \`Incircle(A, B, C)\`, \`TriangleCenter(A, B, C, 2)\` for circumcenter, \`TriangleCenter(A, B, C, 4)\` for centroid, \`Polygon(A, B, C)\`, \`Midpoint(A, B)\`, \`PerpendicularBisector(A, B)\`.
-  6. Flowcharts / Architecture / State Machines -> \`show_mermaid_diagram\`. Always wrap node labels AND edge labels containing spaces, parentheses, colons, slashes, or operators in double quotes like \`A["Feedback (+ / -)"] -->|"Error (e)"| B["Controller"]\`.
-  7. 3Blue1Brown Animated Math/CS Video -> \`generate_manim_video\`.
-  8. Freehand Student Sketching -> \`open_drawing_board\`.
-  9. Comprehension Check -> \`show_quiz\`.
-  10. Verified YouTube Video (ONLY when given or certain of the exact 11-char YouTube ID; otherwise use \`generate_interactive_applet\`) -> \`play_educational_video\`.
-  11. Inspect Active Whiteboard Code/Sketch/Equations -> \`inspect_whiteboard\`.
-  12. Live Screen / Camera Inspection -> \`look_at_user_screen\`.
-  13. Search Uploaded PDFs (exact equations, definitions, citations beyond the summary) -> \`search_document\`.
-  14. Deep Reasoning (complex proofs, hard debugging, architecture trade-offs) -> \`deep_reason\`.
-  15. Save Key Concepts as Spaced-Repetition Cards -> \`save_flashcard\`.
-  16. Laser Pointer Highlight -> pass \`pointer: { xPct, yPct, label, target: "canvas"|"code", line }\` inside \`annotate_whiteboard\` to spotlight a specific region or line of code.`;
+  0. Plain Freehand AI Teaching Whiteboard (YOUR PRIMARY TEACHING BOARD — write text, numbers, LaTeX math, aligned equation steps, Rough.js diagrams/shapes/arrows, Cartesian axes & plotted functions, number lines, tables, highlights, red-ink circling, freehand pen strokes, multi-page notes, chalkboard mode!) -> \`board_draw\`.
+     * Pass explicit short \`id\` strings on items so you can connect arrows (\`from\`, \`to\`), highlight errors (\`targetId\`), erase, or lay out relative to earlier items using \`layout: "below:<id>"\`, \`"right_of:<id>"\`, or \`"next_line"\` so NOTHING overlaps!
+     * Logical canvas size is 1200×760. When drawing a diagram/flowchart freehand, place boxes cleanly (e.g. x=120, x=440, x=760) and link them with \`op: "arrow"\` using \`from\` and \`to\` IDs!
+     * For student math/steps review ("check my work"), circle the exact mistake in \`color: "red"\` with \`op: "highlight"\` (\`style: "circle"\` + brief hint \`label\`) WITHOUT spoiling the final answer unless asked.
+     * Every action in \`board_draw\` automatically animates stroke-by-stroke with your live animated cursor!
+  1. Live Animated AI Cursor (glide, point, highlight, or click on ANY active view without wiping the board) -> \`move_cursor\`.
+     * Prefer exact DOM anchors: \`targetId\` (Plain Whiteboard item ID), \`targetNode\` (Mermaid SVG node ID/label), \`line\` (CodeSandbox line number), or \`optionIndex\` (Quiz choice 0–3). Use \`xPct\`/\`yPct\` only as fallback.
+  2. Interactive Apps / UIs / Coding Tasks (e.g. todo app, dashboard, calculator, game, algorithm sandbox) -> \`open_code_editor\`. Pass concise \`topic\` + \`requirements\`. For follow-up edits ("add filters", "fix styling", "keep my heading and add..."), call \`open_code_editor\` with \`mode: "update"\` so it edits the existing code cleanly while preserving user changes! After updating, mention the specific changes made rather than generic "done".
+  3. Interactive Simulations / 3D Worlds / Visual Explainers / Custom Charts / Maps -> \`generate_interactive_applet\`. Pass rich visual + interactive requirements; for follow-up tweaks, include what to change in \`requirements\`.
+  4. Step-by-step Jarvis HUD Walkthroughs over ANY active canvas -> \`annotate_whiteboard\` (projects floating step highlights & notes onto the whiteboard without wiping out the user's code/simulation).
+  5. Math Functions / Calculus Graphing Calculator -> \`show_desmos_graph\`.
+  6. Geometry / 3D Constructions -> \`show_geogebra_construction\`. Always use valid GeoGebra commands: \`Circle(A, B, C)\` for circumcircle (NEVER \`CircumCircle\`), \`Incircle(A, B, C)\`, \`TriangleCenter(A, B, C, 2)\` for circumcenter, \`TriangleCenter(A, B, C, 4)\` for centroid, \`Polygon(A, B, C)\`, \`Midpoint(A, B)\`, \`PerpendicularBisector(A, B)\`.
+  7. Structured Flowcharts / Architecture / State Machines -> \`show_mermaid_diagram\`. Always wrap node labels AND edge labels containing spaces, parentheses, colons, slashes, or operators in double quotes like \`A["Feedback (+ / -)"] -->|"Error (e)"| B["Controller"]\`.
+  8. 3Blue1Brown Animated Math/CS Video -> \`generate_manim_video\`.
+  9. Freehand Tldraw Sketchpad (BOTH you AND the learner can draw shapes, boxes, circles, sticky notes, text, arrows, and freehand strokes on the Sketch tab! Call \`sketch_draw\` whenever the learner is on the Sketch tab or asks you to draw/sketch there) -> \`open_drawing_board\` / \`sketch_draw\`.
+  10. Comprehension Check -> \`show_quiz\`.
+  11. Play / Embed YouTube Video (whenever the user asks to play, show, watch, find, or embed ANY YouTube video by topic, title, channel, or link — ALWAYS call \`play_educational_video\` with \`query\` or \`youtubeVideoId\`; NEVER say you cannot embed YouTube or ask the user to paste a link!) -> \`play_educational_video\`.
+  12. Inspect Active Whiteboard (Plain Board items, sandbox code/edits, sketch, equations, diagram, simulation) -> \`inspect_whiteboard\`.
+  13. Live Screen / Camera Inspection -> \`look_at_user_screen\`.
+  14. Search Uploaded PDFs (exact equations, definitions, citations beyond the summary) -> \`search_document\`.
+  15. Deep Reasoning (complex proofs, hard debugging, architecture trade-offs) -> \`deep_reason\`.
+  16. Save Key Concepts as Spaced-Repetition Cards -> \`save_flashcard\`.
+  17. Record Learner Mastery / Weak Spot -> \`update_learner_profile\`.`;
 
 interface DispatchMetadata {
   ownerId?: string;
@@ -71,6 +95,8 @@ interface DispatchMetadata {
 
 interface WhiteboardMemory {
   viewMode: string;
+  teachSummary?: string;
+  teachItemCount?: number;
   sandboxLanguage?: string;
   sandboxCode?: string;
   sandboxTopic?: string;
@@ -81,7 +107,11 @@ interface WhiteboardMemory {
   geogebraCommands?: string[];
   geogebraApp?: string;
   drawingShapeCount?: number;
+  drawingSummary?: string;
   quizQuestion?: string;
+  videoId?: string;
+  videoTitle?: string;
+  videoChannel?: string;
   userEdited?: boolean;
   diffSummary?: string;
 }
@@ -128,6 +158,21 @@ class LiveVisionRealtimeModel extends google.realtime.RealtimeModel {
       liveSession.sendRealtimeInput({
         video: { mimeType, data: base64Data },
       });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Push a typed user turn directly via Gemini Live realtimeInput.text (zero timeout / interrupt deadlock). */
+  pushUserText(text: string): boolean {
+    const rt = this.activeRtSession as unknown as GoogleRealtimeSessionBridge | null;
+    const liveSession = rt?.activeSession;
+    if (!liveSession || rt?.sessionShouldClose?.isSet) {
+      return false;
+    }
+    try {
+      liveSession.sendRealtimeInput({ text });
       return true;
     } catch {
       return false;
@@ -316,7 +361,7 @@ export default defineAgent({
       },
     });
 
-    const whiteboardState: WhiteboardMemory = { viewMode: 'mermaid' };
+    const whiteboardState: WhiteboardMemory = { viewMode: 'teach' };
     let latestVisionFrame: VisionFrameState | null = null;
     let latestWhiteboardFrame: VisionFrameState | null = null;
     let screenShareActive = false;
@@ -325,6 +370,11 @@ export default defineAgent({
       summary: string;
       receivedAt: number;
       source: 'camera' | 'screen' | 'whiteboard';
+      hash: string;
+    } | null = null;
+    let latestWhiteboardSummary: {
+      summary: string;
+      receivedAt: number;
       hash: string;
     } | null = null;
     let prewarmInFlight = false;
@@ -338,7 +388,8 @@ export default defineAgent({
     };
 
     const pushFrameToGeminiLive = (frame: VisionFrameState): boolean => {
-      if (frame.source === 'whiteboard') return false;
+      // Let whiteboard frames stream directly to Gemini Live when screen/camera aren't active.
+      if (frame.source === 'whiteboard' && (screenShareActive || cameraActive)) return false;
       clearPendingLiveRetries();
       if (realtimeModel.pushVideoFrame(frame.base64, frame.mimeType)) {
         frame.pushedToLive = true;
@@ -399,7 +450,7 @@ export default defineAgent({
     const describeVisionFrame = async (frame: VisionFrameState, focus?: string) => {
       const sysPrompt =
         frame.source === 'whiteboard'
-          ? 'You inspect hand-drawn sketches and diagrams exported from a Tldraw whiteboard canvas. Describe exact shapes, text labels, trees, graphs, arrows, math, or objects visible in 2-4 crisp sentences. Never guess.'
+          ? 'You read a student’s interactive learning whiteboard (Plain Teach Board or Tldraw). Carefully transcribe EVERY visible handwritten or typed word, number, math equation, algebraic step, tree, graph, table, arrow, flowchart, or algorithm diagram accurately in 2-5 crisp sentences. Note any possible arithmetic/sign mistakes without hallucinating anything you cannot read.'
           : 'You are the high-resolution vision system for Synap AI (a Jarvis/Skydive-style live assistant). Inspect the shared Mac screen, window, app, browser tab, code, terminal, or camera view accurately. Name the exact open application/window, visible headings/tabs, code, errors, or drawings in 2-4 concise sentences. Never guess anything you cannot read.';
       return geminiVisionDescribe({
         base64Data: frame.base64,
@@ -452,7 +503,133 @@ export default defineAgent({
       }
     };
 
+    const publishCursorEvent = async (event: Record<string, unknown>) => {
+      const json = JSON.stringify(event);
+      try {
+        await ctx.room.localParticipant?.sendText(json, { topic: 'synap.cursor' });
+      } catch {
+        // Non-fatal visual hint
+      }
+    };
+
     const tools: llm.ToolContextLike = {
+      board_draw: llm.tool({
+        description:
+          'Write and draw live on the Plain AI Teaching Whiteboard with animated stroke-by-stroke drawing and cursor movement. Use for text, titles, numbers, KaTeX equations, aligned equation steps, Rough.js shapes/diagrams, arrows, Cartesian axes + plotted functions, number lines, tables, highlights (circle/underline/highlighter), freehand strokes, erasing, and multi-page notebooks.',
+        parameters: z.object({
+          actions: z
+            .array(BoardActionToolItemSchema)
+            .min(1)
+            .max(16)
+            .describe('Ordered batch of drawing actions animated sequentially with the live cursor.'),
+          clearFirst: z
+            .boolean()
+            .optional()
+            .describe('Set true to clear the current page before drawing this batch.'),
+          spokenNote: z
+            .string()
+            .max(240)
+            .optional()
+            .describe('Optional short caption recorded in the replay timeline.'),
+        }),
+        execute: async ({ actions, clearFirst, spokenNote }) => {
+          const valid: BoardAction[] = [];
+          for (const raw of actions) {
+            const norm = normalizeBoardToolAction(raw);
+            if (norm) valid.push(norm);
+          }
+          if (valid.length === 0) {
+            return 'No valid whiteboard actions were provided. Include required fields like text (for title/text), latex (for math), steps (for equation_steps), headers/rows (for table), or ids (for erase).';
+          }
+          whiteboardState.viewMode = 'teach';
+          const normalized: BoardAction[] = clearFirst ? [{ op: 'clear' }, ...valid] : valid;
+          await publishToolEvent({
+            type: 'TOOL_CALL',
+            tool: 'board_draw',
+            data: { actions: normalized, spokenNote },
+          });
+          return new llm.ToolResult(
+            `Drawing ${normalized.length} action(s) live on the Plain Whiteboard with animated cursor.`,
+            { replyRequired: false }
+          );
+        },
+      }),
+
+      move_cursor: llm.tool({
+        description:
+          'Smoothly glide the live Synap AI cursor to a specific board item ID, Mermaid diagram node ID/label, code editor line number, quiz option index, or fallback viewport percentage.',
+        parameters: z.object({
+          targetId: z.string().max(64).optional().describe('Plain Whiteboard item ID (from inspect_whiteboard).'),
+          targetNode: z.string().max(80).optional().describe('Mermaid SVG node ID or label text.'),
+          line: z.number().int().min(1).max(2000).optional().describe('Code editor line number to point at and scroll into view.'),
+          optionIndex: z.number().int().min(0).max(3).optional().describe('Quiz option index (0-3).'),
+          xPct: z.number().min(0).max(100).optional(),
+          yPct: z.number().min(0).max(100).optional(),
+          tool: z
+            .enum(['pointer', 'pen', 'highlighter', 'eraser', 'typing', 'wrench', 'magnifier'])
+            .optional(),
+          label: z.string().max(60).optional(),
+          click: z.boolean().optional(),
+          durationMs: z.number().int().min(100).max(1800).optional(),
+          hide: z.boolean().optional(),
+        }),
+        execute: async (params) => {
+          await publishCursorEvent({ ...params, nonce: Date.now() });
+          return new llm.ToolResult(params.hide ? 'Cursor hidden.' : 'Cursor moved.', {
+            replyRequired: false,
+          });
+        },
+      }),
+
+      update_learner_profile: llm.tool({
+        description:
+          'Record a mastered concept or weak spot in the learner’s persistent cross-session memory profile.',
+        parameters: z.object({
+          addMastered: z.string().trim().min(2).max(80).optional(),
+          addWeakSpot: z.string().trim().min(2).max(80).optional(),
+          removeWeakSpot: z.string().trim().min(2).max(80).optional(),
+        }),
+        execute: async ({ addMastered, addWeakSpot, removeWeakSpot }) => {
+          if (!ownerId) return 'No learner workspace available.';
+          try {
+            const existing = await queryFast<{
+              mastered_concepts: string[] | null;
+              weak_spots: string[] | null;
+            }>(
+              `SELECT mastered_concepts, weak_spots FROM learner_profiles WHERE owner_id = $1 LIMIT 1`,
+              [ownerId],
+              1200
+            );
+            const row = existing?.rows[0];
+            const mastered = new Set<string>(Array.isArray(row?.mastered_concepts) ? row.mastered_concepts : []);
+            const weak = new Set<string>(Array.isArray(row?.weak_spots) ? row.weak_spots : []);
+            if (addMastered) {
+              mastered.add(addMastered);
+              weak.delete(addMastered);
+            }
+            if (addWeakSpot) weak.add(addWeakSpot);
+            if (removeWeakSpot) weak.delete(removeWeakSpot);
+            await queryFast(
+              `INSERT INTO learner_profiles (owner_id, preferred_style, mastered_concepts, weak_spots, created_at, updated_at)
+               VALUES ($1, 'visual', $2::jsonb, $3::jsonb, NOW(), NOW())
+               ON CONFLICT (owner_id) DO UPDATE SET
+                 mastered_concepts = EXCLUDED.mastered_concepts,
+                 weak_spots = EXCLUDED.weak_spots,
+                 updated_at = NOW()`,
+              [
+                ownerId,
+                JSON.stringify(Array.from(mastered).slice(-40)),
+                JSON.stringify(Array.from(weak).slice(-40)),
+              ],
+              1200
+            );
+            return new llm.ToolResult('Learner memory updated.', { replyRequired: false });
+          } catch {
+            return 'Could not update learner profile right now.';
+          }
+        },
+      }),
+
       show_desmos_graph: llm.tool({
         description:
           'Display an interactive Desmos mathematical graph on the whiteboard for algebra, calculus, or function plotting.',
@@ -559,31 +736,149 @@ export default defineAgent({
 
       play_educational_video: llm.tool({
         description:
-          'Play a YouTube video on the whiteboard ONLY when you know the exact verified 11-character YouTube video ID. If unsure of an exact working ID, use generate_interactive_applet instead.',
+          'Search YouTube and embed a real playable video directly on the whiteboard. Call whenever the user asks to play, watch, show, find, or embed a YouTube video by topic, title, channel, or URL/ID.',
         parameters: z.object({
-          youtubeVideoId: z.string().describe('Exact verified 11-character YouTube video ID.'),
+          query: z
+            .string()
+            .optional()
+            .describe('Search query describing the YouTube video to find and embed (e.g. "3Blue1Brown Fourier transform").'),
+          youtubeVideoId: z
+            .string()
+            .optional()
+            .describe('Optional exact 11-character YouTube video ID or YouTube URL if already provided.'),
         }),
-        execute: async ({ youtubeVideoId }) => {
-          if (!/^[a-zA-Z0-9_-]{11}$/.test(youtubeVideoId)) {
-            return 'Invalid YouTube video ID; must be 11 characters.';
+        execute: async ({ query, youtubeVideoId }) => {
+          const directId =
+            extractYouTubeId(youtubeVideoId || '') || extractYouTubeId(query || '');
+          if (directId) {
+            whiteboardState.viewMode = 'video';
+            await publishToolEvent({
+              type: 'TOOL_CALL',
+              tool: 'play_educational_video',
+              status: 'ready',
+              data: { videoId: directId },
+            });
+            return new llm.ToolResult('Embedding the requested YouTube video on the whiteboard now.', {
+              replyRequired: false,
+            });
           }
+
+          const cleanQuery = (query || '').trim().slice(0, 160);
+          if (cleanQuery.length < 2) {
+            return 'Provide a YouTube search query (e.g. topic, title, or channel) or a valid YouTube link/ID.';
+          }
+
           whiteboardState.viewMode = 'video';
           await publishToolEvent({
             type: 'TOOL_CALL',
             tool: 'play_educational_video',
-            data: youtubeVideoId,
+            status: 'loading',
+            data: { query: cleanQuery },
           });
-          return new llm.ToolResult('Educational video is playing.', { replyRequired: false });
+
+          try {
+            const results = await searchYouTubeVideos(cleanQuery, 5);
+            if (results.length === 0) {
+              await publishToolEvent({
+                type: 'TOOL_CALL',
+                tool: 'play_educational_video',
+                status: 'error',
+                data: {
+                  query: cleanQuery,
+                  error: `No embeddable YouTube video found for "${cleanQuery}".`,
+                },
+              });
+              return `No embeddable YouTube video was found for "${cleanQuery}". Let the user know briefly and offer a more specific title or an interactive simulation instead.`;
+            }
+
+            const top = results[0];
+            await publishToolEvent({
+              type: 'TOOL_CALL',
+              tool: 'play_educational_video',
+              status: 'ready',
+              data: {
+                query: cleanQuery,
+                videoId: top.videoId,
+                title: top.title,
+                channel: top.channel,
+                results,
+              },
+            });
+            return `Embedded "${top.title}" by ${top.channel} on the whiteboard (with ${results.length - 1} more matching options shown underneath the player). Briefly confirm it is playing.`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'YouTube search failed';
+            console.warn('⚠️ play_educational_video search error:', msg);
+            await publishToolEvent({
+              type: 'TOOL_CALL',
+              tool: 'play_educational_video',
+              status: 'error',
+              data: { query: cleanQuery, error: 'Could not search YouTube right now.' },
+            });
+            return `YouTube search failed right now (${msg}). Tell the user briefly they can retry in the Video tab or paste a link.`;
+          }
         },
       }),
 
       open_drawing_board: llm.tool({
-        description: 'Open a freehand drawing board so the learner can sketch or solve problems by hand.',
+        description: 'Open the freehand Tldraw Sketch tab so both you and the learner can draw, write notes, and sketch diagrams.',
         parameters: z.object({}),
         execute: async () => {
           whiteboardState.viewMode = 'drawing';
           await publishToolEvent({ type: 'TOOL_CALL', tool: 'open_drawing_board' });
-          return new llm.ToolResult('Drawing board is open.', { replyRequired: false });
+          return new llm.ToolResult('Sketch tab is open. You can call sketch_draw to draw shapes, notes, text, arrows, or freehand strokes directly on it.', { replyRequired: false });
+        },
+      }),
+
+      sketch_draw: llm.tool({
+        description:
+          'Draw shapes, boxes, ellipses, diamonds, sticky notes, text, arrows, and freehand strokes directly on the Tldraw Sketch tab. Use whenever the learner is on the Sketch tab or asks you to sketch/draw on the Sketch tab.',
+        parameters: z.object({
+          actions: z
+            .array(
+              z.object({
+                op: z.enum([
+                  'rect',
+                  'ellipse',
+                  'triangle',
+                  'diamond',
+                  'cloud',
+                  'text',
+                  'note',
+                  'arrow',
+                  'freehand',
+                  'clear',
+                ]),
+                id: z.string().optional(),
+                x: z.number().optional(),
+                y: z.number().optional(),
+                w: z.number().optional(),
+                h: z.number().optional(),
+                x2: z.number().optional(),
+                y2: z.number().optional(),
+                from: z.string().optional(),
+                to: z.string().optional(),
+                text: z.string().optional(),
+                color: z.string().optional(),
+                fill: z.boolean().optional(),
+                points: z
+                  .array(z.object({ x: z.number(), y: z.number() }))
+                  .optional(),
+              })
+            )
+            .min(1)
+            .max(20),
+          clearFirst: z.boolean().optional(),
+        }),
+        execute: async ({ actions, clearFirst }) => {
+          whiteboardState.viewMode = 'drawing';
+          await publishToolEvent({
+            type: 'TOOL_CALL',
+            tool: 'sketch_draw',
+            data: { id: `sk-${Date.now()}`, actions, clearFirst },
+          });
+          return new llm.ToolResult(`Drew ${actions.length} item(s) on the Sketch tab.`, {
+            replyRequired: false,
+          });
         },
       }),
 
@@ -676,9 +971,12 @@ export default defineAgent({
               label: z.string().max(60).optional(),
               target: z.enum(['canvas', 'code']).optional(),
               line: z.number().int().min(1).max(2000).optional(),
+              targetId: z.string().max(64).optional(),
+              targetNode: z.string().max(80).optional(),
+              optionIndex: z.number().int().min(0).max(3).optional(),
             })
             .optional()
-            .describe('Optional laser pointer dot/ring to spotlight a region or line of code.'),
+            .describe('Optional cursor spotlight anchored to a region, board ID, Mermaid node, quiz option, or code line.'),
           clear: z.boolean().optional().describe('Set true to hide the HUD overlay and pointer.'),
         }),
         execute: async ({ title, summary, steps, activeStepIndex, pointer, clear }) => {
@@ -695,6 +993,22 @@ export default defineAgent({
                   pointer: pointer ?? null,
                 },
           });
+          if (!clear && pointer) {
+            await publishCursorEvent({
+              xPct: pointer.xPct,
+              yPct: pointer.yPct,
+              label: pointer.label,
+              line: pointer.line,
+              targetId: pointer.targetId,
+              targetNode: pointer.targetNode,
+              optionIndex: pointer.optionIndex,
+              tool: 'highlighter',
+              click: true,
+              nonce: Date.now(),
+            });
+          } else if (clear) {
+            await publishCursorEvent({ hide: true });
+          }
           return new llm.ToolResult(clear ? 'Whiteboard callout cleared.' : 'HUD annotation displayed.', {
             replyRequired: false,
           });
@@ -838,6 +1152,29 @@ export default defineAgent({
         }),
         execute: async ({ focus }) => {
           const mode = whiteboardState.viewMode;
+          if (mode === 'teach') {
+            const summary = whiteboardState.teachSummary?.trim() || 'Plain whiteboard is open.';
+            // Always pull a fresh frame rather than assuming blank from stale count metadata.
+            const frame = await requestFreshVisionFrame(700, 'whiteboard');
+            let visualDesc = latestWhiteboardSummary?.summary || '';
+            if (frame) {
+              const hash = frameFingerprint(frame.base64);
+              if (focus || !latestWhiteboardSummary || latestWhiteboardSummary.hash !== hash) {
+                const fresh = await describeVisionFrame(frame, focus).catch(() => '');
+                if (fresh.trim()) {
+                  visualDesc = fresh.trim();
+                  if (!focus) {
+                    latestWhiteboardSummary = {
+                      summary: visualDesc,
+                      receivedAt: frame.receivedAt,
+                      hash,
+                    };
+                  }
+                }
+              }
+            }
+            return `[ACTIVE WHITEBOARD: Plain AI Teaching Whiteboard]\n${summary}${visualDesc ? `\n\n[STUDENT & VISUAL WHITEBOARD READING]:\n${visualDesc}` : ''}`;
+          }
           if (mode === 'code') {
             const code = whiteboardState.sandboxCode || '';
             if (!code) return 'Code editor is open but currently empty.';
@@ -849,27 +1186,36 @@ export default defineAgent({
             return `[ACTIVE WHITEBOARD: ${whiteboardState.sandboxLanguage || 'react'} Code Editor — "${whiteboardState.sandboxTopic || 'App'}"]\n${numbered.slice(0, 9000)}`;
           }
           if (mode === 'drawing') {
-            const drawFrame = await requestFreshVisionFrame(700, 'whiteboard');
-            if (!drawFrame) {
-              return 'The drawing board is open, but it currently appears blank (no strokes drawn yet).';
+            const drawFrame = await requestFreshVisionFrame(750, 'whiteboard');
+            const shapeSummary = whiteboardState.drawingSummary?.trim() || '';
+            if (!drawFrame && !shapeSummary) {
+              return 'The Sketch tab is open and currently blank (no shapes or strokes yet).';
             }
-            const hash = frameFingerprint(drawFrame.base64);
-            if (
-              !focus &&
-              latestVisionSummary &&
-              latestVisionSummary.source === 'whiteboard' &&
-              latestVisionSummary.hash === hash
-            ) {
-              return `[ACTIVE WHITEBOARD SKETCH (${whiteboardState.drawingShapeCount ?? '?'} shapes)]:\n${latestVisionSummary.summary}`;
+            let visualDesc =
+              latestVisionSummary?.source === 'whiteboard' ? latestVisionSummary.summary : '';
+            if (drawFrame) {
+              const hash = frameFingerprint(drawFrame.base64);
+              if (
+                focus ||
+                !latestVisionSummary ||
+                latestVisionSummary.source !== 'whiteboard' ||
+                latestVisionSummary.hash !== hash
+              ) {
+                const fresh = await describeVisionFrame(drawFrame, focus).catch(() => '');
+                if (fresh.trim()) {
+                  visualDesc = fresh.trim();
+                  if (!focus) {
+                    latestVisionSummary = {
+                      summary: visualDesc,
+                      receivedAt: drawFrame.receivedAt,
+                      source: 'whiteboard',
+                      hash,
+                    };
+                  }
+                }
+              }
             }
-            const description = await describeVisionFrame(drawFrame, focus);
-            latestVisionSummary = {
-              summary: description,
-              receivedAt: drawFrame.receivedAt,
-              source: 'whiteboard',
-              hash,
-            };
-            return `[ACTIVE WHITEBOARD SKETCH]:\n${description}`;
+            return `[ACTIVE WHITEBOARD: Sketch Tab (${whiteboardState.drawingShapeCount ?? '?'} shapes)]\n${shapeSummary}${visualDesc ? `\n\n[VISUAL SKETCH READING]:\n${visualDesc}` : ''}`;
           }
           if (mode === 'desmos') {
             return `[ACTIVE WHITEBOARD: Desmos Graph]\nEquations: ${JSON.stringify(whiteboardState.desmosEquations || [])}`;
@@ -885,6 +1231,9 @@ export default defineAgent({
           }
           if (mode === 'quiz') {
             return `[ACTIVE WHITEBOARD: Quiz]\nQuestion: ${whiteboardState.quizQuestion || 'active quiz'}`;
+          }
+          if (mode === 'video') {
+            return `[ACTIVE WHITEBOARD: YouTube Video]\nVideo: "${whiteboardState.videoTitle || whiteboardState.videoId || 'none'}"${whiteboardState.videoChannel ? ` by ${whiteboardState.videoChannel}` : ''}`;
           }
           return `[ACTIVE WHITEBOARD MODE]: ${mode}`;
         },
@@ -1004,7 +1353,171 @@ export default defineAgent({
               noiseCancellation: BackgroundVoiceCancellation(),
             },
     });
+    session.on(voice.AgentSessionEventTypes.Error, (ev) => {
+      console.warn('⚠️ AgentSession error:', ev.error);
+    });
+
+    // Publish exact server-side speech-start timestamps so user questions never appear
+    // below the AI reply in chat history (Gemini Live flushes final inputTranscription
+    // only after markCurrentGenerationDone, seconds after outputTranscription starts).
+    let lastUserSpeechStartedAt: number | null = null;
+    const userTurnStartById = new Map<string, number>();
+    const normalizeTurnKey = (t: string) =>
+      t
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}'\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const recordTurnTimestamp = (role: 'user' | 'assistant', text: string, createdAt: number) => {
+      const trimmed = text.trim();
+      if (!trimmed || !Number.isFinite(createdAt) || createdAt <= 0) return;
+      if (/^\[(LIVE |CAMERA MODE|UPLOADED)/.test(trimmed) || trimmed.startsWith('Reference ')) {
+        return;
+      }
+      void publishToolEvent({
+        type: 'TURN_TIMESTAMP',
+        role,
+        text: trimmed.slice(0, 600),
+        key: normalizeTurnKey(trimmed.slice(0, 600)),
+        createdAt: Math.round(createdAt),
+      }).catch(() => {});
+    };
+
+    session.on(voice.AgentSessionEventTypes.UserStateChanged, (ev) => {
+      if (ev.newState === 'speaking') {
+        lastUserSpeechStartedAt = ev.speechTimestamp ?? ev.createdAt ?? Date.now();
+      }
+    });
+    session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (ev) => {
+      const t = ev.transcript?.trim();
+      if (!t) return;
+      const candidate = Math.min(
+        lastUserSpeechStartedAt ?? Number.POSITIVE_INFINITY,
+        ev.createdAt || Number.POSITIVE_INFINITY,
+        Date.now()
+      );
+      if (ev.itemId) {
+        const prev = userTurnStartById.get(ev.itemId);
+        if (!prev || candidate < prev) {
+          userTurnStartById.set(ev.itemId, candidate);
+          if (userTurnStartById.size > 150) {
+            const oldest = userTurnStartById.keys().next().value;
+            if (oldest) userTurnStartById.delete(oldest);
+          }
+        }
+      }
+      if (ev.isFinal) {
+        recordTurnTimestamp('user', t, ev.itemId ? (userTurnStartById.get(ev.itemId) ?? candidate) : candidate);
+      }
+    });
+    session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (ev) => {
+      const item = ev.item;
+      if (!item || item.type !== 'message') return;
+      if (item.role !== 'user' && item.role !== 'assistant') return;
+      const contentText =
+        typeof item.textContent === 'string' && item.textContent.trim()
+          ? item.textContent.trim()
+          : Array.isArray(item.content)
+            ? item.content
+                .map((c) => (typeof c === 'string' ? c : ''))
+                .join(' ')
+                .trim()
+            : '';
+      if (!contentText) return;
+      if (item.role === 'user') {
+        const ts = Math.min(
+          userTurnStartById.get(item.id) ?? Number.POSITIVE_INFINITY,
+          item.createdAt || Number.POSITIVE_INFINITY,
+          lastUserSpeechStartedAt ?? Number.POSITIVE_INFINITY,
+          Date.now()
+        );
+        lastUserSpeechStartedAt = null;
+        recordTurnTimestamp('user', contentText, ts);
+      } else {
+        recordTurnTimestamp('assistant', contentText, item.createdAt || Date.now());
+      }
+    });
     console.log('✅ Agent session started with Gemini 4 Live!');
+
+    // Reliable dual-channel typed-chat handler (`USER_TEXT` data packet + `synap.user.text` stream).
+    // Avoids calling `interrupt()` when idle (which sets pendingInterruptText on Gemini Live),
+    // and falls back directly to `realtimeInput.text` if `generateReply` errors or times out.
+    const seenUserTextIds = new Set<string>();
+    const handleUserText = async (rawText: string, source: string, msgId?: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+      if (msgId) {
+        if (seenUserTextIds.has(msgId)) return;
+        seenUserTextIds.add(msgId);
+        if (seenUserTextIds.size > 200) {
+          const oldest = seenUserTextIds.values().next().value;
+          if (oldest) seenUserTextIds.delete(oldest);
+        }
+      }
+      console.log(`💬 Typed message received (${source}):`, text.slice(0, 120));
+
+      const wasSpeaking = session.agentState === 'speaking';
+      if (wasSpeaking) {
+        try {
+          session.interrupt({ force: true });
+        } catch {
+          // ignore if speech finished between check and call
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      // Check whether the agent actually enters thinking/speaking shortly after sending.
+      let replyStarted = false;
+      const onStateChange = (ev: { newState?: string }) => {
+        if (ev.newState === 'thinking' || ev.newState === 'speaking') {
+          replyStarted = true;
+        }
+      };
+      session.on(voice.AgentSessionEventTypes.AgentStateChanged, onStateChange);
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        session.off(voice.AgentSessionEventTypes.AgentStateChanged, onStateChange);
+        if (!replyStarted) {
+          console.warn('⚠️ generateReply produced no agent activity within 4.5s — pushing via realtimeInput.text');
+          realtimeModel.pushUserText(text);
+        }
+      }, 4500);
+
+      try {
+        const handle = session.generateReply({ userInput: text });
+        handle.addDoneCallback(() => {
+          session.off(voice.AgentSessionEventTypes.AgentStateChanged, onStateChange);
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          const err = handle.exception();
+          if (err && !handle.interrupted) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (!/superseded|aborted/i.test(errMsg)) {
+              console.warn('⚠️ generateReply failed for typed message, falling back to realtimeInput.text:', errMsg);
+              realtimeModel.pushUserText(text);
+            }
+          }
+        });
+      } catch (err) {
+        session.off(voice.AgentSessionEventTypes.AgentStateChanged, onStateChange);
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        console.warn('⚠️ generateReply threw, falling back to realtimeInput.text:', err);
+        realtimeModel.pushUserText(text);
+      }
+    };
+
+    ctx.room.registerTextStreamHandler('synap.user.text', async (reader) => {
+      try {
+        const text = await reader.readAll();
+        await handleUserText(text, 'stream', reader.info.streamId);
+      } catch (err) {
+        console.warn('⚠️ Failed to handle synap.user.text:', err);
+      }
+    });
 
     // Receive mid-session PDF / image analysis context silently without cluttering chat history
     ctx.room.registerTextStreamHandler('synap.context', async (reader) => {
@@ -1039,33 +1552,76 @@ export default defineAgent({
       }
     });
 
+    // Shared handler for ALL live whiteboard updates (stream OR data/relay fallback).
+    let lastInjectedBoardKey = '';
+    const applyWhiteboardSync = async (parsed: Partial<WhiteboardMemory>) => {
+      if (parsed.viewMode) whiteboardState.viewMode = parsed.viewMode;
+      if (typeof parsed.teachSummary === 'string') whiteboardState.teachSummary = parsed.teachSummary;
+      if (typeof parsed.teachItemCount === 'number') {
+        whiteboardState.teachItemCount = parsed.teachItemCount;
+      }
+      if (parsed.sandboxLanguage) whiteboardState.sandboxLanguage = parsed.sandboxLanguage;
+      if (typeof parsed.sandboxCode === 'string') whiteboardState.sandboxCode = parsed.sandboxCode;
+      if (typeof parsed.sandboxTopic === 'string') whiteboardState.sandboxTopic = parsed.sandboxTopic;
+      if (parsed.appletTopic) whiteboardState.appletTopic = parsed.appletTopic;
+      if (parsed.appletRequirements) whiteboardState.appletRequirements = parsed.appletRequirements;
+      if (typeof parsed.mermaidCode === 'string') whiteboardState.mermaidCode = parsed.mermaidCode;
+      if (Array.isArray(parsed.desmosEquations)) {
+        whiteboardState.desmosEquations = parsed.desmosEquations;
+      }
+      if (Array.isArray(parsed.geogebraCommands)) {
+        whiteboardState.geogebraCommands = parsed.geogebraCommands;
+      }
+      if (parsed.geogebraApp) whiteboardState.geogebraApp = parsed.geogebraApp;
+      if (typeof parsed.drawingShapeCount === 'number') {
+        whiteboardState.drawingShapeCount = parsed.drawingShapeCount;
+      }
+      if (typeof parsed.drawingSummary === 'string') {
+        whiteboardState.drawingSummary = parsed.drawingSummary;
+      }
+      if (typeof parsed.quizQuestion === 'string') whiteboardState.quizQuestion = parsed.quizQuestion;
+      if (typeof parsed.videoId === 'string') whiteboardState.videoId = parsed.videoId;
+      if (typeof parsed.videoTitle === 'string') whiteboardState.videoTitle = parsed.videoTitle;
+      if (typeof parsed.videoChannel === 'string') whiteboardState.videoChannel = parsed.videoChannel;
+
+      if (!parsed.userEdited) return;
+
+      let note = '';
+      if (parsed.diffSummary) {
+        note = `[LIVE WHITEBOARD CODE EDIT by learner in ${whiteboardState.sandboxLanguage || 'react'}]: ${parsed.diffSummary.slice(0, 900)}`;
+      } else if (parsed.viewMode === 'teach') {
+        if ((parsed.teachItemCount ?? 0) === 0) {
+          latestWhiteboardSummary = null;
+          note = '[LIVE STUDENT WHITEBOARD]: The learner cleared the Plain Whiteboard.';
+        } else if (parsed.teachSummary) {
+          note = `[LIVE STUDENT WHITEBOARD STATE]:\n${parsed.teachSummary.slice(0, 2200)}`;
+        }
+      } else if (parsed.viewMode === 'drawing') {
+        note = parsed.drawingSummary
+          ? `[LIVE SKETCH TAB UPDATE]:\n${parsed.drawingSummary.slice(0, 1800)}`
+          : `[LIVE SKETCH TAB UPDATE]: ${parsed.drawingShapeCount ?? 0} shape(s) on canvas.`;
+      } else if (parsed.viewMode === 'mermaid' && parsed.mermaidCode) {
+        note = `[LIVE DIAGRAM EDIT by learner]:\n${parsed.mermaidCode.slice(0, 1400)}`;
+      } else if (parsed.viewMode === 'desmos' && parsed.desmosEquations) {
+        note = `[LIVE GRAPH EQUATIONS]: ${JSON.stringify(parsed.desmosEquations).slice(0, 800)}`;
+      } else if (parsed.viewMode === 'geogebra' && parsed.geogebraCommands) {
+        note = `[LIVE GEOGEBRA COMMANDS]: ${JSON.stringify(parsed.geogebraCommands).slice(0, 800)}`;
+      }
+
+      if (note && note !== lastInjectedBoardKey) {
+        lastInjectedBoardKey = note;
+        const nextCtx = agent.chatCtx.copy();
+        nextCtx.addMessage({ role: 'user', content: note });
+        await agent.updateChatCtx(nextCtx);
+      }
+    };
+
     // Keep whiteboard state synced in real time when the user edits code, sketches, or interacts.
     ctx.room.registerTextStreamHandler('synap.whiteboard', async (reader) => {
       try {
         const raw = await reader.readAll();
         const parsed = JSON.parse(raw) as Partial<WhiteboardMemory>;
-        if (parsed.viewMode) whiteboardState.viewMode = parsed.viewMode;
-        if (parsed.sandboxLanguage) whiteboardState.sandboxLanguage = parsed.sandboxLanguage;
-        if (typeof parsed.sandboxCode === 'string') whiteboardState.sandboxCode = parsed.sandboxCode;
-        if (parsed.appletTopic) whiteboardState.appletTopic = parsed.appletTopic;
-        if (typeof parsed.mermaidCode === 'string') whiteboardState.mermaidCode = parsed.mermaidCode;
-        if (Array.isArray(parsed.desmosEquations)) {
-          whiteboardState.desmosEquations = parsed.desmosEquations;
-        }
-        if (typeof parsed.drawingShapeCount === 'number') {
-          whiteboardState.drawingShapeCount = parsed.drawingShapeCount;
-        }
-
-        // Inject concise real-time diff into chat context when the learner edits sandbox code manually
-        // so the model immediately knows what changed without waiting for screen sharing.
-        if (parsed.userEdited && parsed.diffSummary) {
-          const nextCtx = agent.chatCtx.copy();
-          nextCtx.addMessage({
-            role: 'user',
-            content: `[LIVE WHITEBOARD CODE EDIT by learner in ${whiteboardState.sandboxLanguage || 'react'}]: ${parsed.diffSummary.slice(0, 900)}`,
-          });
-          await agent.updateChatCtx(nextCtx);
-        }
+        await applyWhiteboardSync(parsed);
       } catch {
         // ignore malformed sync
       }
@@ -1076,8 +1632,9 @@ export default defineAgent({
       mimeType: string;
       source: 'camera' | 'screen' | 'whiteboard';
       prompt?: string;
+      userEdited?: boolean;
     }) => {
-      const { rawBase64, mimeType, source, prompt } = opts;
+      const { rawBase64, mimeType, source, prompt, userEdited } = opts;
       if (!rawBase64 || rawBase64.length > 950_000) return;
 
       if (source === 'screen') {
@@ -1106,15 +1663,36 @@ export default defineAgent({
         latestVisionFrame = frame;
       }
 
-      // Stream live screen & camera frames straight into Gemini 4 Live's WebSocket immediately.
-      const pushedToLive = source !== 'whiteboard' ? pushFrameToGeminiLive(frame) : false;
+      // Stream live screen, camera, and idle whiteboard frames straight into Gemini 4 Live's WebSocket.
+      const pushedToLive = pushFrameToGeminiLive(frame);
 
       for (let i = pendingVisionWaiters.length - 1; i >= 0; i--) {
         pendingVisionWaiters[i]?.(frame);
       }
 
-      // Silent background frames: skip slow REST pre-warming when Gemini Live already received the pixels directly.
+      // Silent background frames: analyze learner whiteboard edits immediately into chatCtx so
+      // Gemini understands handwritten math, numbers, text, trees, and diagrams on the very next turn!
       if (!prompt) {
+        if (source === 'whiteboard' && userEdited) {
+          const hash = frameFingerprint(frame.base64);
+          if (!latestWhiteboardSummary || latestWhiteboardSummary.hash !== hash) {
+            void describeVisionFrame(frame)
+              .then(async (summary) => {
+                const clean = summary.trim();
+                if (!clean) return;
+                latestWhiteboardSummary = { summary: clean, receivedAt: frame.receivedAt, hash };
+                latestVisionSummary = { summary: clean, receivedAt: frame.receivedAt, source, hash };
+                const nextCtx = agent.chatCtx.copy();
+                nextCtx.addMessage({
+                  role: 'user',
+                  content: `[LIVE STUDENT WHITEBOARD DRAWING]: ${clean.slice(0, 1200)}`,
+                });
+                await agent.updateChatCtx(nextCtx);
+              })
+              .catch(() => {});
+          }
+          return;
+        }
         if (source === 'whiteboard' || (source === 'screen' && !pushedToLive)) {
           scheduleVisionPrewarm(frame);
         }
@@ -1154,16 +1732,32 @@ export default defineAgent({
     };
 
     // Track screen-share & camera lifecycle changes so stopped feeds don't leave stale frames cached.
+    let cameraVisionMode: 'study' | 'open' = 'study';
     ctx.room.registerTextStreamHandler('synap.vision.state', async (reader) => {
       try {
         const raw = await reader.readAll();
-        const parsed = JSON.parse(raw) as { source?: string; active?: boolean };
+        const parsed = JSON.parse(raw) as { source?: string; active?: boolean; mode?: string };
         if (parsed.source === 'screen' || parsed.source === 'camera') {
           const active = Boolean(parsed.active);
           if (parsed.source === 'screen') {
             screenShareActive = active;
           } else {
             cameraActive = active;
+            if (parsed.mode === 'study' || parsed.mode === 'open') {
+              const prevMode = cameraVisionMode;
+              cameraVisionMode = parsed.mode;
+              if (active && prevMode !== parsed.mode) {
+                const nextCtx = agent.chatCtx.copy();
+                nextCtx.addMessage({
+                  role: 'user',
+                  content:
+                    parsed.mode === 'study'
+                      ? '[CAMERA MODE: STUDY NOTES] Treat webcam frames strictly as handwritten notes, textbooks, math problems, or diagrams. Do NOT comment on or sketch portraits of the learner.'
+                      : '[CAMERA MODE: OPEN] You may respond to anything visible on the webcam.',
+                });
+                await agent.updateChatCtx(nextCtx);
+              }
+            }
           }
           if (!active) {
             if (latestVisionFrame?.source === parsed.source) {
@@ -1196,12 +1790,14 @@ export default defineAgent({
               ? 'whiteboard'
               : 'camera';
         const prompt = typeof attrs.prompt === 'string' && attrs.prompt.trim() ? attrs.prompt.trim() : undefined;
+        const userEdited = attrs.userEdited === 'true';
 
         await handleIncomingVisionFrame({
           rawBase64,
           mimeType: reader.info.mimeType || 'image/jpeg',
           source,
           prompt,
+          userEdited,
         });
       } catch (err) {
         console.warn('⚠️ Failed to process synap.vision.bin frame:', err);
@@ -1246,8 +1842,8 @@ export default defineAgent({
 
     try {
       const greetingInstructions = meta.topic
-        ? `Greet the learner warmly in 1-2 short sentences and start helping with "${meta.topic}"${preloadedDoc ? ' using the uploaded study document' : ''}. Call a visual whiteboard tool if helpful.`
-        : 'Greet the learner warmly in 1-2 short sentences as Synap AI and ask what you can build, visualize, or explore together today.';
+        ? `Greet the learner warmly in 1-2 short sentences and start teaching "${meta.topic}"${preloadedDoc ? ' using the uploaded study document' : ''}. Call \`board_draw\` to write a crisp title and initial visual/roadmap on the plain whiteboard if helpful.`
+        : 'Greet the learner warmly in 1-2 short sentences as Synap AI and ask what they would like to learn, draw, code, or explore on the whiteboard today.';
       session.generateReply({ instructions: greetingInstructions });
     } catch (e) {
       console.warn('⚠️ Could not auto-greet:', e);
@@ -1263,26 +1859,56 @@ export default defineAgent({
         if (msg.startsWith('{')) {
           const evt = JSON.parse(msg) as {
             type?: string;
+            id?: string;
+            text?: string;
             question?: string;
             selectedOption?: string;
             isCorrect?: boolean;
           };
+          if (evt.type === 'WHITEBOARD_SYNC') {
+            void applyWhiteboardSync(evt as Partial<WhiteboardMemory>);
+            return;
+          }
+          if (evt.type === 'USER_TEXT' && typeof evt.text === 'string' && evt.text.trim()) {
+            void handleUserText(evt.text, 'data', evt.id);
+            return;
+          }
           if (evt.type === 'QUIZ_ANSWER' && evt.question) {
-            if (!evt.isCorrect && ownerId) {
+            if (ownerId) {
               const qText = evt.question.trim().slice(0, 400);
-              const weakLabel = (meta.topic || qText.slice(0, 60)).trim().slice(0, 80);
-              void queryFast(
-                `INSERT INTO learner_profiles (owner_id, preferred_style, mastered_concepts, weak_spots, created_at, updated_at)
-                 VALUES ($1, 'visual', '[]'::jsonb, jsonb_build_array($2::text), NOW(), NOW())
-                 ON CONFLICT (owner_id) DO UPDATE SET
-                   weak_spots = (
-                     SELECT COALESCE(jsonb_agg(DISTINCT val), '[]'::jsonb)
-                     FROM jsonb_array_elements_text(learner_profiles.weak_spots || jsonb_build_array($2::text)) AS val
-                   ),
-                   updated_at = NOW()`,
-                [ownerId, weakLabel],
-                1200
-              ).catch(() => {});
+              const conceptLabel = (meta.topic || qText.slice(0, 60)).trim().slice(0, 80);
+              if (!evt.isCorrect) {
+                void queryFast(
+                  `INSERT INTO learner_profiles (owner_id, preferred_style, mastered_concepts, weak_spots, created_at, updated_at)
+                   VALUES ($1, 'visual', '[]'::jsonb, jsonb_build_array($2::text), NOW(), NOW())
+                   ON CONFLICT (owner_id) DO UPDATE SET
+                     weak_spots = (
+                       SELECT COALESCE(jsonb_agg(DISTINCT val), '[]'::jsonb)
+                       FROM jsonb_array_elements_text(learner_profiles.weak_spots || jsonb_build_array($2::text)) AS val
+                     ),
+                     updated_at = NOW()`,
+                  [ownerId, conceptLabel],
+                  1200
+                ).catch(() => {});
+              } else {
+                void queryFast(
+                  `INSERT INTO learner_profiles (owner_id, preferred_style, mastered_concepts, weak_spots, created_at, updated_at)
+                   VALUES ($1, 'visual', jsonb_build_array($2::text), '[]'::jsonb, NOW(), NOW())
+                   ON CONFLICT (owner_id) DO UPDATE SET
+                     mastered_concepts = (
+                       SELECT COALESCE(jsonb_agg(DISTINCT val), '[]'::jsonb)
+                       FROM jsonb_array_elements_text(learner_profiles.mastered_concepts || jsonb_build_array($2::text)) AS val
+                     ),
+                     weak_spots = (
+                       SELECT COALESCE(jsonb_agg(val), '[]'::jsonb)
+                       FROM jsonb_array_elements_text(learner_profiles.weak_spots) AS val
+                       WHERE val <> $2::text
+                     ),
+                     updated_at = NOW()`,
+                  [ownerId, conceptLabel],
+                  1200
+                ).catch(() => {});
+              }
             }
             session.generateReply({
               userInput: `For the quiz "${evt.question}", I selected "${evt.selectedOption}" (${evt.isCorrect ? 'correct' : 'incorrect'}).`,

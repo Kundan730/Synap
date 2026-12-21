@@ -25,9 +25,10 @@ interface SessionRow extends AnalyticsSessionSummary {
 }
 
 const MODE_COLORS: Record<string, string> = {
+  teach: "#4f46e5",
   code: "#0f172a",
   html: "#312e81",
-  mermaid: "#4f46e5",
+  mermaid: "#6366f1",
   desmos: "#0284c7",
   geogebra: "#0d9488",
   manim: "#7c3aed",

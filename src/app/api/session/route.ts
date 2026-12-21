@@ -9,9 +9,12 @@ import {
   readJsonBody,
 } from "@/lib/security";
 
-const MAX_STATE_BYTES = 512 * 1024;
+import { BoardActionSchema } from "@/lib/teachBoard";
+
+const MAX_STATE_BYTES = 768 * 1024;
 
 const ViewModeEnum = z.enum([
+  "teach",
   "mermaid",
   "desmos",
   "html",
@@ -22,6 +25,14 @@ const ViewModeEnum = z.enum([
   "manim",
   "geogebra",
 ]);
+
+const BoardEnvelopeSchema = z.object({
+  id: z.string().max(80),
+  action: BoardActionSchema,
+  author: z.enum(["ai", "user"]),
+  createdAt: z.number(),
+  spokenNote: z.string().max(300).optional(),
+});
 
 const MessageSchema = z.object({
   id: z.string().max(120),
@@ -54,6 +65,10 @@ const SessionStateSchema = z.object({
     .optional(),
   geogebraCommands: z.array(z.string().max(400)).max(60).optional(),
   geogebraApp: z.enum(["graphing", "geometry", "3d", "classic", "scientific"]).optional(),
+  teachActions: z.array(BoardEnvelopeSchema).max(400).optional(),
+  notesMd: z.string().max(40_000).optional(),
+  summaryMd: z.string().max(24_000).optional(),
+  manimVideoUrl: z.string().max(500).optional(),
 });
 
 export async function GET(req: NextRequest) {
@@ -80,14 +95,15 @@ export async function GET(req: NextRequest) {
       created_at: Date;
       upload_id: string | null;
       topic: string | null;
+      share_token: string | null;
     }>(
-      `SELECT state, version, updated_at, created_at, upload_id, topic
+      `SELECT state, version, updated_at, created_at, upload_id, topic, share_token
        FROM sessions WHERE room = $1 AND owner_id = $2 LIMIT 1`,
       [room, auth.session.uid]
     );
     const row = res.rows[0];
     if (!row) {
-      return NextResponse.json({ state: null, version: 0, updatedAt: null });
+      return NextResponse.json({ state: null, version: 0, updatedAt: null, shareToken: null });
     }
     return NextResponse.json({
       state: row.state ?? null,
@@ -96,6 +112,7 @@ export async function GET(req: NextRequest) {
       createdAt: row.created_at ?? null,
       uploadId: row.upload_id ?? null,
       topic: row.topic ?? null,
+      shareToken: row.share_token ?? null,
     });
   } catch (e) {
     console.error("Postgres session GET error:", e);
@@ -118,10 +135,17 @@ export async function POST(req: NextRequest) {
     room?: unknown;
     state?: unknown;
     expectedVersion?: unknown;
+    thumbnail?: unknown;
   }>(req);
   if (!bodyResult.ok) return bodyResult.response;
 
-  const { room, state, expectedVersion } = bodyResult.data;
+  const { room, state, expectedVersion, thumbnail } = bodyResult.data;
+  const validThumbnail =
+    typeof thumbnail === "string" &&
+    thumbnail.length <= 80_000 &&
+    /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(thumbnail)
+      ? thumbnail
+      : null;
 
   if (!isSafeRoom(room)) {
     return NextResponse.json({ error: 'Invalid "room"' }, { status: 400 });
@@ -183,8 +207,8 @@ export async function POST(req: NextRequest) {
     const nextState = { ...validState, usedModes: mergedModes };
 
     await query(
-      `INSERT INTO sessions (room, owner_id, topic, upload_id, view_mode, used_modes, message_count, state, version, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10, $10)
+      `INSERT INTO sessions (room, owner_id, topic, upload_id, view_mode, used_modes, message_count, state, version, thumbnail, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb, $9, $10, $11, $11)
        ON CONFLICT (room) DO UPDATE SET
          topic = EXCLUDED.topic,
          upload_id = EXCLUDED.upload_id,
@@ -193,17 +217,19 @@ export async function POST(req: NextRequest) {
          message_count = EXCLUDED.message_count,
          state = EXCLUDED.state,
          version = EXCLUDED.version,
+         thumbnail = COALESCE(EXCLUDED.thumbnail, sessions.thumbnail),
          updated_at = EXCLUDED.updated_at`,
       [
         room,
         auth.session.uid,
         topic,
         uploadId,
-        validState.viewMode ?? "mermaid",
+        validState.viewMode ?? "teach",
         JSON.stringify(mergedModes),
         messages.length,
         JSON.stringify(nextState),
         nextVersion,
+        validThumbnail,
         now,
       ]
     );

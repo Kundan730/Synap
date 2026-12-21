@@ -6,29 +6,35 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
   ArrowLeft,
-  BookmarkPlus,
   BookOpen,
   Camera,
+  Check,
   CheckCircle2,
   Circle,
+  Compass,
   Download,
   Eye,
   FileText,
+  Film,
+  HelpCircle,
   Image as ImageIcon,
   Layers,
   Loader2,
   Maximize2,
   MessageSquare,
+  Mic,
   Minimize2,
   Monitor,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   PenTool,
   PhoneOff,
+  PlaySquare,
   Printer,
   RefreshCw,
   Send,
-  Sparkles,
+  Share2,
   Square,
   Upload as UploadIcon,
   Video,
@@ -39,12 +45,38 @@ import {
 import Link from "next/link";
 import Image from "next/image";
 import dynamic from "next/dynamic";
-import ReactMarkdown from "react-markdown";
 import Logo from "@/components/Logo";
+import MathMarkdown from "@/components/MathMarkdown";
+import AgentCursorOverlay, {
+  type AgentCursorOverlayHandle,
+  type CursorTipState,
+} from "@/components/AgentCursorOverlay";
+import type { TeachBoardExport } from "@/components/TeachBoard";
+import type { SketchBatch } from "@/components/DrawingBoard";
 import type { QuizData } from "@/components/QuizRenderer";
 import { authFetch, ensureAuthSession, type ClientAuthUser } from "@/lib/clientAuth";
+import type { CursorCommand } from "@/lib/cursor";
 import { summarizeCodeDiff } from "@/lib/diff";
-import { buildStudyPackMarkdown, buildStudyPackPrintableHtml } from "@/lib/export";
+import {
+  buildStudyPackMarkdown,
+  buildStudyPackPrintableHtml,
+  printHtmlDocument,
+  type ExportScope,
+} from "@/lib/export";
+import { renderStudyCardPngDataUrl } from "@/lib/studyCard";
+import {
+  BoardActionSchema,
+  type BoardAction,
+  type BoardActionEnvelope,
+} from "@/lib/teachBoard";
+import { extractYouTubeId, type YouTubeSearchResult } from "@/lib/youtube";
+import {
+  coalesceChatMessages,
+  dedupeTranscriptTurns,
+  isEchoOrDuplicateUserTurn,
+  normalizeTranscriptText,
+  type TranscriptEntry,
+} from "@/lib/transcript";
 
 import {
   LiveKitRoom,
@@ -53,15 +85,14 @@ import {
   DisconnectButton,
   useAudioPlayback,
   useChat,
+  useConnectionState,
   useDataChannel,
   useLocalParticipant,
   useRoomContext,
-  useTrackTranscription,
-  useTracks,
   useTranscriptions,
   useVoiceAssistant,
 } from "@livekit/components-react";
-import { Track } from "livekit-client";
+import { ConnectionState, Track } from "livekit-client";
 import "@livekit/components-styles";
 
 // Lazy-load every whiteboard renderer so initial /session bundle stays tiny and connects fast.
@@ -72,6 +103,10 @@ const RendererFallback = () => (
   </div>
 );
 
+const TeachBoard = dynamic(() => import("@/components/TeachBoard"), {
+  ssr: false,
+  loading: RendererFallback,
+});
 const MermaidRenderer = dynamic(() => import("@/components/MermaidRenderer"), {
   ssr: false,
   loading: RendererFallback,
@@ -111,6 +146,7 @@ const QuizRenderer = dynamic(() => import("@/components/QuizRenderer"), {
 
 type Tab = "chat" | "notes" | "summary" | "upload";
 type ViewMode =
+  | "teach"
   | "mermaid"
   | "desmos"
   | "html"
@@ -120,6 +156,32 @@ type ViewMode =
   | "quiz"
   | "manim"
   | "geogebra";
+
+const MODE_TABS: Array<{ id: ViewMode; label: string }> = [
+  { id: "teach", label: "Board" },
+  { id: "code", label: "Code" },
+  { id: "mermaid", label: "Diagram" },
+  { id: "desmos", label: "Graph" },
+  { id: "geogebra", label: "Geo" },
+  { id: "html", label: "Sim" },
+  { id: "manim", label: "Manim" },
+  { id: "quiz", label: "Quiz" },
+  { id: "drawing", label: "Sketch" },
+  { id: "video", label: "Video" },
+];
+
+function dataUrlToJpegBytes(dataUrl: string): Uint8Array | null {
+  try {
+    const comma = dataUrl.indexOf(",");
+    if (comma === -1) return null;
+    const raw = atob(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
 
 interface ChatMsg {
   id: string;
@@ -147,6 +209,9 @@ interface ToolEventPayload {
   tool?: string;
   status?: "loading" | "ready" | "error";
   data?: unknown;
+  role?: "user" | "assistant";
+  key?: string;
+  createdAt?: number;
 }
 
 interface PointerTarget {
@@ -155,6 +220,9 @@ interface PointerTarget {
   label?: string;
   target?: "canvas" | "code";
   line?: number;
+  targetId?: string;
+  targetNode?: string;
+  optionIndex?: number;
 }
 
 interface CalloutData {
@@ -215,7 +283,7 @@ const ChatBubble = memo(function ChatBubble({ message }: { message: ChatMsg }) {
         <div className="text-sm leading-relaxed whitespace-pre-wrap font-medium">
           {message.role === "ai" ? (
             <div className="prose prose-sm max-w-none prose-p:my-1 prose-headings:my-2 prose-ul:my-1 prose-li:my-0 text-slate-800">
-              <ReactMarkdown>{message.text}</ReactMarkdown>
+              <MathMarkdown>{message.text}</MathMarkdown>
             </div>
           ) : (
             <p>{message.text}</p>
@@ -243,6 +311,54 @@ export default function SessionPage() {
       <SessionPageInner />
     </Suspense>
   );
+}
+
+const LIVEKIT_ROOM_OPTIONS = {
+  adaptiveStream: true,
+  dynacast: true,
+  // Dual-PC mode avoids livekit-client v2.26's singlePeerConnection teardown race
+  // (`NegotiationError: cannot negotiate on closed engine`) during React StrictMode remounts.
+  singlePeerConnection: false,
+  disconnectOnPageLeave: true,
+  audioCaptureDefaults: {
+    echoCancellation: true,
+    autoGainControl: true,
+    noiseSuppression: true,
+  },
+  publishDefaults: {
+    dtx: true,
+    red: true,
+  },
+};
+
+/**
+ * Enables the local microphone only after LiveKit reaches Connected state,
+ * preventing React 19 StrictMode double-mount `NegotiationError: cannot negotiate on closed engine`.
+ */
+function SafeAutoMic() {
+  const connectionState = useConnectionState();
+  const { localParticipant } = useLocalParticipant();
+  const enabledOnceRef = useRef(false);
+
+  useEffect(() => {
+    if (connectionState !== ConnectionState.Connected || enabledOnceRef.current) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled || enabledOnceRef.current) return;
+      enabledOnceRef.current = true;
+      void localParticipant.setMicrophoneEnabled(true).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/closed engine|disconnected|abort/i.test(msg)) return;
+        console.warn("Could not auto-enable microphone:", msg);
+      });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [connectionState, localParticipant]);
+
+  return null;
 }
 
 function slugifyUserForRoom(name: string): string {
@@ -455,28 +571,19 @@ function SessionPageInner() {
   return (
     <LiveKitRoom
       video={false}
-      audio={true}
+      audio={false}
       token={token}
       serverUrl={livekitUrl}
-      options={{
-        adaptiveStream: true,
-        dynacast: true,
-        singlePeerConnection: true,
-        disconnectOnPageLeave: true,
-        audioCaptureDefaults: {
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: true,
-        },
-        publishDefaults: {
-          dtx: true,
-          red: true,
-        },
-      }}
+      options={LIVEKIT_ROOM_OPTIONS}
       data-lk-theme="default"
       style={{ height: "100vh", display: "flex", flexDirection: "column" }}
+      onError={(err) => {
+        if (/cannot negotiate on closed engine/i.test(err?.message || "")) return;
+        console.error("LiveKit room error:", err);
+      }}
       onDisconnected={() => setToken("")}
     >
+      <SafeAutoMic />
       <ActiveSessionUI initialUploadId={resolvedUploadId} />
       <RoomAudioRenderer />
     </LiveKitRoom>
@@ -507,16 +614,34 @@ function ActiveSessionUI({
     OUT --> C3["Mermaid, Desmos and GeoGebra"]
     OUT --> C4["Drawing Board, Quiz and Jarvis HUD"]`
   );
-  const [vizLoading, setVizLoading] = useState(false);
+  const [appletLoading, setAppletLoading] = useState(false);
+  const [manimLoading, setManimLoading] = useState(false);
+  const [manimElapsedSec, setManimElapsedSec] = useState(0);
+  const [videoLoading, setVideoLoading] = useState(false);
 
   const sp = useSearchParams();
   const seedTopic = sp.get("topic") || "";
   const [topic, setTopic] = useState(seedTopic || "General Learning");
 
-  const [viewMode, setViewMode] = useState<ViewMode>("mermaid");
+  const [viewMode, setViewMode] = useState<ViewMode>("teach");
+  const [teachActions, setTeachActions] = useState<BoardActionEnvelope[]>([]);
+  const [teachHydratedCount, setTeachHydratedCount] = useState(0);
+  const [teachRedoStack, setTeachRedoStack] = useState<BoardActionEnvelope[]>([]);
+  const [sketchBatch, setSketchBatch] = useState<SketchBatch | null>(null);
+  const [sketchSyncStatus, setSketchSyncStatus] = useState<"idle" | "syncing" | "synced">("idle");
+  const sketchSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [cursorCmd, setCursorCmd] = useState<CursorCommand | null>(null);
+  const [manimReadyBadge, setManimReadyBadge] = useState(false);
+  const [simReadyBadge, setSimReadyBadge] = useState(false);
+  const [videoReadyBadge, setVideoReadyBadge] = useState(false);
   const [desmosEquations, setDesmosEquations] = useState<string[]>([]);
   const [htmlAppletCode, setHtmlAppletCode] = useState<string>("");
   const [videoId, setVideoId] = useState<string>("");
+  const [videoTitle, setVideoTitle] = useState<string>("");
+  const [videoChannel, setVideoChannel] = useState<string>("");
+  const [videoQuery, setVideoQuery] = useState<string>("");
+  const [videoResults, setVideoResults] = useState<YouTubeSearchResult[]>([]);
+  const [videoError, setVideoError] = useState<string>("");
   const [manimVideoUrl, setManimVideoUrl] = useState<string>("");
   const [manimError, setManimError] = useState<string>("");
   const [lastManimTopic, setLastManimTopic] = useState<string>("");
@@ -528,6 +653,7 @@ function ActiveSessionUI({
   const [sandboxCode, setSandboxCode] = useState<string>("");
   const [sandboxLang, setSandboxLang] = useState<string>("react");
   const [sandboxLoading, setSandboxLoading] = useState(false);
+  const vizLoading = appletLoading || manimLoading || sandboxLoading || videoLoading;
   const [sandboxError, setSandboxError] = useState<string>("");
   const [sandboxTopic, setSandboxTopic] = useState<string>("");
   const [sandboxVersion, setSandboxVersion] = useState<number>(0);
@@ -541,7 +667,15 @@ function ActiveSessionUI({
   const [dbOffline, setDbOffline] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [autoFixingLabel, setAutoFixingLabel] = useState<string | null>(null);
-  const [flashcardsBusy, setFlashcardsBusy] = useState(false);
+  const [cardExportBusy, setCardExportBusy] = useState(false);
+  const [pdfExportBusy, setPdfExportBusy] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [shareToken, setShareToken] = useState<string | null>(null);
+  const [pttEnabled, setPttEnabled] = useState(false);
+  const [pttHolding, setPttHolding] = useState(false);
+  const [cameraMode, setCameraMode] = useState<"study" | "open">("study");
+  const [userTurnTimestamps, setUserTurnTimestamps] = useState<Record<string, number>>({});
 
   const [quizData, setQuizData] = useState<QuizData | null>(null);
 
@@ -578,18 +712,29 @@ function ActiveSessionUI({
     screen: { sig: Uint8Array; sentAt: number } | null;
     camera: { sig: Uint8Array; sentAt: number } | null;
   }>({ screen: null, camera: null });
+  const whiteboardStageRef = useRef<HTMLDivElement>(null);
+  const cursorOverlayRef = useRef<AgentCursorOverlayHandle>(null);
+  const teachExporterRef = useRef<(() => Promise<TeachBoardExport | null>) | null>(null);
+  const teachSummaryRef = useRef<string>("Plain whiteboard is open and blank.");
+  const teachItemCountRef = useRef<number>(0);
+  const sketchSummaryRef = useRef<string>("Sketch board is open and blank.");
+  const sketchCountRef = useRef<number>(0);
   const drawingExporterRef = useRef<
-    (() => Promise<{ dataUrl: string; shapeCount: number } | null>) | null
+    (() => Promise<{ dataUrl: string; shapeCount: number; summary?: string } | null>) | null
   >(null);
   const lastSentRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
-  const viewModeRef = useRef<ViewMode>("mermaid");
+  const viewModeRef = useRef<ViewMode>("teach");
   const sandboxTopicRef = useRef("");
   const chatEnd = useRef<HTMLDivElement>(null);
   const sessionVersionRef = useRef<number>(0);
-  const usedModesRef = useRef<Set<ViewMode>>(new Set(["mermaid"]));
+  const usedModesRef = useRef<Set<ViewMode>>(new Set(["teach"]));
   const uploadIdRef = useRef<string>(initialUploadId);
   const appletFixCountRef = useRef<Map<string, number>>(new Map());
   const codeFixCountRef = useRef<Map<string, number>>(new Map());
+  const lastCodeErrRef = useRef<{ msg: string; at: number }>({ msg: "", at: 0 });
+  const autoFixTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mermaidFixCountRef = useRef<Map<string, number>>(new Map());
+  const geogebraFixCountRef = useRef<Map<string, number>>(new Map());
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const manimPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -605,13 +750,41 @@ function ActiveSessionUI({
   }, [viewMode]);
 
   useEffect(() => {
+    if (!manimLoading) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setManimElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [manimLoading]);
+
+  useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (manimPollRef.current) clearTimeout(manimPollRef.current);
+      if (sketchSyncTimerRef.current) clearTimeout(sketchSyncTimerRef.current);
+      if (autoFixTimerRef.current) clearTimeout(autoFixTimerRef.current);
     };
   }, []);
 
+  // Suppress benign LiveKit teardown DataStreamError when disconnecting mid-stream (StrictMode / room leave).
+  useEffect(() => {
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason ?? "");
+      if (
+        /Room disconnected in the middle of receiving data/i.test(msg) ||
+        /cannot negotiate on closed engine/i.test(msg)
+      ) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => window.removeEventListener("unhandledrejection", onUnhandledRejection);
+  }, []);
+
   const room = useRoomContext();
+  const connectionState = useConnectionState();
   const { localParticipant } = useLocalParticipant();
   const { canPlayAudio, startAudio } = useAudioPlayback(room);
   const isCameraOn = Boolean(cameraStream);
@@ -623,55 +796,60 @@ function ActiveSessionUI({
   const agentTranscriptions = voiceAssistant.agentTranscriptions;
   const lkTranscriptions = useTranscriptions({ room });
 
-  // User microphone transcriptions & persistent AI turn transcripts (retains full multi-turn history)
-  const userAudioTracks = useTracks([Track.Source.Microphone]);
-  const userAudioTrack = userAudioTracks.find(
-    (t) => t.participant.identity === localParticipant.identity
-  );
-  const { segments: userSegments } = useTrackTranscription(userAudioTrack);
-
+  // Use LiveKit's modern `lk.transcription` text streams as the primary source for both
+  // speaker roles so `ParalellTextOutput`'s dual legacy/stream SG_ IDs never stutter or duplicate.
   const orderedAgentTurns = useMemo(() => {
-    const byId = new Map<
-      string,
-      { id: string; text: string; final: boolean; createdAt: number; order: number }
-    >();
-    let seq = 0;
-
-    for (const seg of agentTranscriptions) {
-      const text = seg.text.trim();
-      if (!text) continue;
-      const existing = byId.get(seg.id);
-      const ts = seg.firstReceivedTime || seg.receivedAt || 0;
-      byId.set(seg.id, {
-        id: seg.id,
-        text: existing && existing.text.length > text.length ? existing.text : text,
-        final: Boolean(seg.final || existing?.final),
-        createdAt: existing?.createdAt || ts,
-        order: existing?.order ?? seq++,
-      });
-    }
-
+    const streamTurns: TranscriptEntry[] = [];
     for (const stream of lkTranscriptions) {
       if (stream.participantInfo.identity === localParticipant.identity) continue;
       const text = stream.text.trim();
       if (!text) continue;
-      const segId = stream.streamInfo.attributes?.["lk.segment_id"] || stream.streamInfo.id;
-      const isFinalAttr = stream.streamInfo.attributes?.["lk.transcription_final"] === "true";
-      const ts = stream.streamInfo.timestamp || 0;
-      const existing = byId.get(segId);
-      byId.set(segId, {
-        id: segId,
-        text: existing && existing.text.length > text.length ? existing.text : text,
-        final: Boolean(isFinalAttr || existing?.final),
-        createdAt: existing?.createdAt || ts,
-        order: existing?.order ?? seq++,
+      streamTurns.push({
+        id: stream.streamInfo.attributes?.["lk.segment_id"] || stream.streamInfo.id,
+        text,
+        final: stream.streamInfo.attributes?.["lk.transcription_final"] === "true",
+        createdAt: stream.streamInfo.timestamp || 0,
       });
     }
 
-    return Array.from(byId.values()).sort(
-      (a, b) => a.createdAt - b.createdAt || a.order - b.order
-    );
+    const legacyTurns: TranscriptEntry[] = [];
+    for (const seg of agentTranscriptions) {
+      const text = seg.text.trim();
+      if (!text) continue;
+      legacyTurns.push({
+        id: seg.id,
+        text,
+        final: Boolean(seg.final),
+        createdAt: seg.firstReceivedTime || seg.receivedAt || 0,
+      });
+    }
+
+    return dedupeTranscriptTurns(streamTurns, legacyTurns);
   }, [agentTranscriptions, lkTranscriptions, localParticipant.identity]);
+
+  const orderedUserTurns = useMemo(() => {
+    const streamTurns: TranscriptEntry[] = [];
+    for (const stream of lkTranscriptions) {
+      if (stream.participantInfo.identity !== localParticipant.identity) continue;
+      const text = stream.text.trim();
+      if (!text) continue;
+      const streamTs = stream.streamInfo.timestamp || 0;
+      const serverTs = userTurnTimestamps[normalizeTranscriptText(text)];
+      const effectiveTs =
+        serverTs && serverTs > 0
+          ? streamTs > 0
+            ? Math.min(streamTs, serverTs)
+            : serverTs
+          : streamTs;
+      streamTurns.push({
+        id: stream.streamInfo.attributes?.["lk.segment_id"] || stream.streamInfo.id,
+        text,
+        final: stream.streamInfo.attributes?.["lk.transcription_final"] === "true",
+        createdAt: effectiveTs,
+      });
+    }
+    return dedupeTranscriptTurns(streamTurns, []);
+  }, [lkTranscriptions, localParticipant.identity, userTurnTimestamps]);
 
   const liveAgentText = useMemo(() => {
     if (orderedAgentTurns.length === 0) return "";
@@ -687,18 +865,17 @@ function ActiveSessionUI({
     for (const m of messages) {
       merged.set(m.id, m);
     }
-    for (const seg of userSegments) {
-      const text = seg.text.trim();
-      if (!seg.final || !text) continue;
-      const id = `u-${seg.id}`;
+    for (const turn of orderedUserTurns) {
+      if (!turn.final) continue;
+      if (isEchoOrDuplicateUserTurn(turn, orderedAgentTurns, messages)) continue;
+      const id = `u-${turn.id}`;
       if (!merged.has(id)) {
-        const ts = seg.firstReceivedTime || seg.receivedAt || 0;
         merged.set(id, {
           id,
           role: "user",
-          text,
-          time: formatTimeFromMs(ts),
-          createdAt: ts,
+          text: turn.text,
+          time: formatTimeFromMs(turn.createdAt),
+          createdAt: turn.createdAt,
         });
       }
     }
@@ -720,33 +897,16 @@ function ActiveSessionUI({
         });
       }
     }
-    const sorted = Array.from(merged.values()).sort(
-      (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)
-    );
-    const coalesced: ChatMsg[] = [];
-    for (const msg of sorted) {
-      const prev = coalesced[coalesced.length - 1];
-      if (
-        prev &&
-        prev.role === "ai" &&
-        msg.role === "ai" &&
-        !/[.!?…:"')\]]$/.test(prev.text.trim()) &&
-        Math.abs((msg.createdAt ?? 0) - (prev.createdAt ?? 0)) < 12_000
-      ) {
-        coalesced[coalesced.length - 1] = {
-          ...prev,
-          text: `${prev.text.trimEnd()} ${msg.text.trimStart()}`,
-          time: msg.time || prev.time,
-          createdAt: msg.createdAt ?? prev.createdAt,
-        };
-      } else {
-        coalesced.push(msg);
-      }
-    }
-    return coalesced;
-  }, [messages, userSegments, orderedAgentTurns, voiceAssistant.state]);
+    const sorted = Array.from(merged.values()).sort((a, b) => {
+      const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0);
+      if (diff !== 0) return diff;
+      if (a.role === b.role) return 0;
+      return a.role === "user" ? -1 : 1;
+    });
+    return coalesceChatMessages(sorted);
+  }, [messages, orderedUserTurns, orderedAgentTurns, voiceAssistant.state]);
 
-  // MongoDB session hydration + debounced save (finalized state only)
+  // Postgres session hydration + debounced save (finalized state only)
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
@@ -767,6 +927,9 @@ function ActiveSessionUI({
         if (typeof data?.uploadId === "string" && data.uploadId && !uploadIdRef.current) {
           uploadIdRef.current = data.uploadId;
         }
+        if (typeof data?.shareToken === "string" && data.shareToken) {
+          setShareToken(data.shareToken);
+        }
         if (data?.state) {
           const s = data.state;
           if (typeof s.topic === "string" && s.topic && !seedTopic) setTopic(s.topic);
@@ -784,6 +947,14 @@ function ActiveSessionUI({
           if (typeof s.sandboxCode === "string") setSandboxCode(s.sandboxCode);
           if (typeof s.sandboxLang === "string") setSandboxLang(s.sandboxLang);
           if (s.quizData) setQuizData(s.quizData);
+          if (Array.isArray(s.teachActions)) {
+            const loaded = s.teachActions as BoardActionEnvelope[];
+            setTeachActions(loaded);
+            setTeachHydratedCount(loaded.length);
+          }
+          if (typeof s.notesMd === "string") setNotesMd(s.notesMd);
+          if (typeof s.summaryMd === "string") setSummaryMd(s.summaryMd);
+          if (typeof s.manimVideoUrl === "string") setManimVideoUrl(s.manimVideoUrl);
         }
       })
       .catch(() => setDbOffline(true))
@@ -810,6 +981,11 @@ function ActiveSessionUI({
         quizData,
         geogebraCommands,
         geogebraApp,
+        teachActions: teachActions.slice(-300),
+        notesMd: notesMd || undefined,
+        summaryMd: summaryMd || undefined,
+        manimVideoUrl:
+          manimVideoUrl && !manimVideoUrl.startsWith("data:") ? manimVideoUrl : undefined,
       },
     };
   }, [
@@ -826,17 +1002,30 @@ function ActiveSessionUI({
     quizData,
     geogebraCommands,
     geogebraApp,
+    teachActions,
+    notesMd,
+    summaryMd,
+    manimVideoUrl,
   ]);
 
   useEffect(() => {
     if (!room?.name || !hydrated || dbOffline) return;
     const timeout = setTimeout(() => {
-      authFetch("/api/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildSessionPayload()),
-      })
-        .then(async (res) => {
+      void (async () => {
+        const boardSnap =
+          teachActions.length > 0 && teachExporterRef.current
+            ? await teachExporterRef.current().catch(() => null)
+            : null;
+        const payload = {
+          ...buildSessionPayload(),
+          ...(boardSnap?.thumbnailDataUrl ? { thumbnail: boardSnap.thumbnailDataUrl } : {}),
+        };
+        try {
+          const res = await authFetch("/api/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
           if (res.status === 409) {
             const conflict = (await res.json().catch(() => ({}))) as { version?: number };
             if (typeof conflict.version === "number") sessionVersionRef.current = conflict.version;
@@ -848,19 +1037,28 @@ function ActiveSessionUI({
           }
           const ok = (await res.json().catch(() => ({}))) as { version?: number };
           if (typeof ok.version === "number") sessionVersionRef.current = ok.version;
-        })
-        .catch(() => setDbOffline(true));
+        } catch {
+          setDbOffline(true);
+        }
+      })();
     }, 2000);
     return () => clearTimeout(timeout);
-  }, [hydrated, dbOffline, room?.name, buildSessionPayload]);
+  }, [hydrated, dbOffline, room?.name, teachActions.length, buildSessionPayload]);
 
   const retrySessionSync = useCallback(async () => {
     if (!room.name) return;
     try {
+      const boardSnap =
+        teachActions.length > 0 && teachExporterRef.current
+          ? await teachExporterRef.current().catch(() => null)
+          : null;
       const res = await authFetch("/api/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildSessionPayload()),
+        body: JSON.stringify({
+          ...buildSessionPayload(),
+          ...(boardSnap?.thumbnailDataUrl ? { thumbnail: boardSnap.thumbnailDataUrl } : {}),
+        }),
       });
       if (res.ok) {
         const ok = (await res.json().catch(() => ({}))) as { version?: number };
@@ -872,7 +1070,7 @@ function ActiveSessionUI({
     } catch {
       setDbOffline(true);
     }
-  }, [room.name, buildSessionPayload]);
+  }, [room.name, teachActions.length, buildSessionPayload]);
 
   const stopAgentSpeaking = useCallback(async () => {
     try {
@@ -885,13 +1083,15 @@ function ActiveSessionUI({
 
   const generateApplet = useCallback(async (args: { topic: string; context?: string }) => {
     setLastAppletArgs(args);
-    setVizLoading(true);
+    setSimReadyBadge(false);
+    setAppletLoading(true);
     setViewMode("html");
     setAppletError("");
     setAppletProgressLines(0);
     if (!args.context) {
       setHtmlAppletCode("");
     }
+    showToast(`Building simulation: ${args.topic.slice(0, 42)}${args.topic.length > 42 ? "…" : ""}`);
     try {
       const res = await authFetch("/api/visualize", {
         method: "POST",
@@ -949,6 +1149,10 @@ function ActiveSessionUI({
                 setAppletError("");
                 setAutoFixingLabel(null);
                 receivedDone = true;
+                if (viewModeRef.current !== "html") {
+                  setSimReadyBadge(true);
+                  showToast("Simulation ready — open Sim tab");
+                }
               }
             }
           }
@@ -960,6 +1164,10 @@ function ActiveSessionUI({
         const data = await res.json();
         if (data.htmlCode) {
           setHtmlAppletCode(data.htmlCode);
+          if (viewModeRef.current !== "html") {
+            setSimReadyBadge(true);
+            showToast("Simulation ready — open Sim tab");
+          }
         } else {
           throw new Error(data.error || "Simulation returned empty HTML");
         }
@@ -969,9 +1177,10 @@ function ActiveSessionUI({
       console.warn("Applet gen error:", msg);
       setAppletError(msg);
     } finally {
-      setVizLoading(false);
+      setAppletLoading(false);
+      cursorOverlayRef.current?.hide();
     }
-  }, []);
+  }, [showToast]);
 
   const generateManim = useCallback(async (manimTopic: string) => {
     if (manimPollRef.current) {
@@ -979,10 +1188,13 @@ function ActiveSessionUI({
       manimPollRef.current = null;
     }
     setLastManimTopic(manimTopic);
-    setVizLoading(true);
+    setManimReadyBadge(false);
+    setManimElapsedSec(0);
+    setManimLoading(true);
     setViewMode("manim");
     setManimVideoUrl("");
     setManimError("");
+    showToast(`Rendering Manim: ${manimTopic.slice(0, 40)}${manimTopic.length > 40 ? "…" : ""}`);
     try {
       const res = await authFetch("/api/manim", {
         method: "POST",
@@ -1002,7 +1214,12 @@ function ActiveSessionUI({
       const directUrl = data.videoUrl || data.videoDataUrl;
       if (directUrl) {
         setManimVideoUrl(directUrl);
-        setVizLoading(false);
+        setManimLoading(false);
+        cursorOverlayRef.current?.hide();
+        if (viewModeRef.current !== "manim") {
+          setManimReadyBadge(true);
+          showToast("Manim animation finished rendering");
+        }
         return;
       }
       if (res.status === 202 && data.jobId) {
@@ -1021,24 +1238,29 @@ function ActiveSessionUI({
             const url = pData.videoUrl || pData.videoDataUrl;
             if (pData.status === "ready" && url) {
               setManimVideoUrl(url);
-              setVizLoading(false);
+              setManimLoading(false);
+              cursorOverlayRef.current?.hide();
+              if (viewModeRef.current !== "manim") {
+                setManimReadyBadge(true);
+                showToast("Manim animation finished rendering");
+              }
               return;
             }
             if (pData.status === "error") {
               setManimError(pData.error || "Manim render failed");
-              setVizLoading(false);
+              setManimLoading(false);
               return;
             }
             if (attempts >= 45) {
               setManimError("Manim render timed out. Try a simpler animation.");
-              setVizLoading(false);
+              setManimLoading(false);
               return;
             }
             manimPollRef.current = setTimeout(() => void poll(), 2500);
           } catch {
             if (attempts >= 45) {
               setManimError("Lost connection while waiting for Manim render.");
-              setVizLoading(false);
+              setManimLoading(false);
               return;
             }
             manimPollRef.current = setTimeout(() => void poll(), 3000);
@@ -1052,25 +1274,205 @@ function ActiveSessionUI({
       const msg = e instanceof Error ? e.message : "Manim animation failed";
       console.warn("Manim gen error:", msg);
       setManimError(msg);
-      setVizLoading(false);
+      setManimLoading(false);
     }
+  }, [showToast]);
+
+  const handleSelectVideo = useCallback(
+    (rawInput: string, meta?: { title?: string; channel?: string }) => {
+      const trimmed = rawInput.trim();
+      setVideoError("");
+      setVideoLoading(false);
+      if (!trimmed) {
+        setVideoId("");
+        setVideoTitle("");
+        setVideoChannel("");
+        return;
+      }
+      const extracted = extractYouTubeId(trimmed);
+      setVideoId(extracted || trimmed);
+      setVideoTitle(meta?.title || "");
+      setVideoChannel(meta?.channel || "");
+      setVideoReadyBadge(false);
+    },
+    []
+  );
+
+  const searchYouTube = useCallback(
+    async (query: string) => {
+      const clean = query.trim();
+      if (!clean) return;
+      const directId = extractYouTubeId(clean);
+      if (directId) {
+        handleSelectVideo(directId);
+        return;
+      }
+      if (clean.length < 2) return;
+      setVideoQuery(clean);
+      setVideoError("");
+      setVideoLoading(true);
+      setVideoReadyBadge(false);
+      setViewMode("video");
+      showToast(`Searching YouTube: ${clean.slice(0, 40)}${clean.length > 40 ? "…" : ""}`);
+      try {
+        const res = await authFetch(`/api/youtube?q=${encodeURIComponent(clean)}`);
+        const json = (await res.json()) as {
+          results?: YouTubeSearchResult[];
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(json?.error || `HTTP ${res.status}`);
+        }
+        const results = Array.isArray(json.results) ? json.results : [];
+        setVideoResults(results);
+        if (results.length === 0) {
+          setVideoError(`No embeddable YouTube video found for "${clean}".`);
+          return;
+        }
+        const top = results[0];
+        setVideoId(top.videoId);
+        setVideoTitle(top.title);
+        setVideoChannel(top.channel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not search YouTube";
+        setVideoError(msg);
+      } finally {
+        setVideoLoading(false);
+      }
+    },
+    [handleSelectVideo, showToast]
+  );
+
+  const sendWhiteboardSync = useCallback(
+    async (payload: Record<string, unknown>) => {
+      if (!room?.name) return;
+      const fullPayload = { ...payload };
+      const json = JSON.stringify(fullPayload);
+      // 1) Primary: LiveKit text stream (`synap.whiteboard`)
+      if (room.state === ConnectionState.Connected) {
+        try {
+          await room.localParticipant.sendText(json, { topic: "synap.whiteboard" });
+          return;
+        } catch (err) {
+          console.warn("synap.whiteboard sendText failed, falling back to publishData:", err);
+        }
+        // 2) Secondary: reliable data packet (`WHITEBOARD_SYNC`)
+        const dataBytes = new TextEncoder().encode(
+          JSON.stringify({ type: "WHITEBOARD_SYNC", ...fullPayload })
+        );
+        if (dataBytes.byteLength <= 14_000) {
+          try {
+            await room.localParticipant.publishData(dataBytes, { reliable: true });
+            return;
+          } catch (err) {
+            console.warn("WHITEBOARD_SYNC publishData failed, falling back to relay:", err);
+          }
+        }
+      }
+      // 3) Guaranteed server-side LiveKit REST relay (works even if WebRTC publisher DC is wedged)
+      if (json.length <= 28_000) {
+        try {
+          await authFetch("/api/livekit/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              room: room.name,
+              type: "WHITEBOARD_SYNC",
+              payload: fullPayload,
+            }),
+          });
+        } catch (err) {
+          console.warn("WHITEBOARD_SYNC relay failed:", err);
+        }
+      }
+    },
+    [room]
+  );
+
+  // Sync active mode and current board snapshot whenever the LiveKit room connects/reconnects.
+  useEffect(() => {
+    if (connectionState !== ConnectionState.Connected) return;
+    void sendWhiteboardSync({
+      viewMode: viewModeRef.current,
+      teachSummary: teachSummaryRef.current.slice(0, 4500),
+      teachItemCount: teachItemCountRef.current,
+      drawingSummary: sketchSummaryRef.current.slice(0, 2000),
+      drawingShapeCount: sketchCountRef.current,
+    });
+  }, [connectionState, sendWhiteboardSync]);
+
+  const triggerCursorChoreography = useCallback((cmd: CursorCommand) => {
+    const stamped = { ...cmd, nonce: cmd.nonce ?? Date.now() };
+    setCursorCmd(stamped);
+    cursorOverlayRef.current?.moveTo(stamped);
   }, []);
 
   const applyToolEvent = useCallback(
     (payload: ToolEventPayload) => {
+      if (
+        payload.type === "TURN_TIMESTAMP" &&
+        payload.role === "user" &&
+        typeof payload.key === "string" &&
+        payload.key &&
+        typeof payload.createdAt === "number" &&
+        payload.createdAt > 0
+      ) {
+        const key = payload.key;
+        const ts = payload.createdAt;
+        setUserTurnTimestamps((prev) => {
+          const existing = prev[key];
+          if (existing !== undefined && existing <= ts) return prev;
+          return { ...prev, [key]: ts };
+        });
+        return;
+      }
       if (payload.type !== "TOOL_CALL") return;
 
-      if (payload.tool === "show_desmos_graph" && Array.isArray(payload.data)) {
+      if (payload.tool === "board_draw" && payload.data && typeof payload.data === "object") {
+        const d = payload.data as { actions?: unknown; spokenNote?: string };
+        if (Array.isArray(d.actions)) {
+          const validEnvelopes: BoardActionEnvelope[] = [];
+          const now = Date.now();
+          for (let i = 0; i < d.actions.length; i++) {
+            const parsed = BoardActionSchema.safeParse(d.actions[i]);
+            if (parsed.success) {
+              validEnvelopes.push({
+                id: `ai-${now}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+                action: parsed.data,
+                author: "ai",
+                createdAt: now + i,
+                ...(i === 0 && d.spokenNote ? { spokenNote: d.spokenNote } : {}),
+              });
+            }
+          }
+          if (validEnvelopes.length > 0) {
+            setTeachActions((curr) => [...curr, ...validEnvelopes].slice(-360));
+            setTeachRedoStack([]);
+            setViewMode("teach");
+          }
+        }
+      } else if (payload.tool === "show_desmos_graph" && Array.isArray(payload.data)) {
         const eqs = payload.data as string[];
-        setCallout(null);
         setDesmosEquations(eqs);
         setViewMode("desmos");
+        triggerCursorChoreography({
+          xPct: 52,
+          yPct: 48,
+          tool: "pen",
+          label: "Plotting",
+          durationMs: 420,
+        });
       } else if (payload.tool === "show_mermaid_diagram" && typeof payload.data === "string") {
-        setCallout(null);
         setMermaidCode(payload.data);
         setViewMode("mermaid");
+        triggerCursorChoreography({
+          xPct: 48,
+          yPct: 42,
+          tool: "pen",
+          label: "Drawing diagram",
+          durationMs: 450,
+        });
       } else if (payload.tool === "generate_interactive_applet" && payload.data) {
-        setCallout(null);
         if (typeof payload.data === "string") {
           appletFixCountRef.current.delete(payload.data);
           void generateApplet({ topic: payload.data });
@@ -1082,10 +1484,8 @@ function ActiveSessionUI({
           }
         }
       } else if (payload.tool === "generate_manim_video" && typeof payload.data === "string") {
-        setCallout(null);
         void generateManim(payload.data);
       } else if (payload.tool === "show_geogebra_construction" && payload.data) {
-        setCallout(null);
         const d = payload.data as {
           commands?: string[];
           appName?: "graphing" | "geometry" | "3d" | "classic" | "scientific";
@@ -1093,13 +1493,75 @@ function ActiveSessionUI({
         if (Array.isArray(d.commands)) setGeogebraCommands(d.commands);
         if (d.appName) setGeogebraApp(d.appName);
         setViewMode("geogebra");
-      } else if (payload.tool === "play_educational_video" && typeof payload.data === "string") {
-        setCallout(null);
-        setVideoId(payload.data);
-        setViewMode("video");
+        triggerCursorChoreography({
+          xPct: 56,
+          yPct: 48,
+          tool: "pen",
+          label: "Constructing",
+          durationMs: 450,
+        });
+      } else if (payload.tool === "play_educational_video" && payload.data) {
+        if (typeof payload.data === "string") {
+          setVideoLoading(false);
+          setVideoError("");
+          setVideoId(payload.data);
+          setVideoTitle("");
+          setVideoChannel("");
+          setVideoReadyBadge(false);
+          setViewMode("video");
+          cursorOverlayRef.current?.hide();
+        } else if (typeof payload.data === "object") {
+          const d = payload.data as {
+            query?: string;
+            videoId?: string;
+            title?: string;
+            channel?: string;
+            results?: YouTubeSearchResult[];
+            error?: string;
+          };
+          if (typeof d.query === "string") setVideoQuery(d.query);
+          if (payload.status === "loading") {
+            setVideoLoading(true);
+            setVideoError("");
+            setVideoReadyBadge(false);
+            setViewMode("video");
+            showToast(
+              `Searching YouTube${d.query ? `: ${d.query.slice(0, 38)}${d.query.length > 38 ? "…" : ""}` : "…"}`
+            );
+          } else if (payload.status === "error") {
+            setVideoLoading(false);
+            setVideoError(d.error || "No embeddable YouTube video found.");
+          } else {
+            setVideoLoading(false);
+            setVideoError("");
+            if (Array.isArray(d.results)) setVideoResults(d.results);
+            if (d.videoId) {
+              setVideoId(d.videoId);
+              setVideoTitle(d.title || "");
+              setVideoChannel(d.channel || "");
+            }
+            if (viewModeRef.current !== "video") {
+              setVideoReadyBadge(true);
+              showToast(`Playing video${d.title ? `: ${d.title.slice(0, 36)}…` : ""}`);
+            }
+            setViewMode("video");
+            cursorOverlayRef.current?.hide();
+          }
+        }
       } else if (payload.tool === "open_drawing_board") {
-        setCallout(null);
         setViewMode("drawing");
+        cursorOverlayRef.current?.hide();
+      } else if (payload.tool === "sketch_draw" && payload.data && typeof payload.data === "object") {
+        const d = payload.data as SketchBatch;
+        if (Array.isArray(d.actions) && d.actions.length > 0) {
+          setSketchBatch({
+            id: d.id || `sk-${Date.now()}`,
+            actions: d.actions,
+            clearFirst: d.clearFirst,
+          });
+          setViewMode("drawing");
+          cursorOverlayRef.current?.hide();
+        }
       } else if (payload.tool === "open_code_editor" && payload.data) {
         const d = payload.data as {
           language?: string;
@@ -1110,38 +1572,96 @@ function ActiveSessionUI({
         const lang = d.language || "react";
         setSandboxLang(lang);
         if (d.topic) {
-          if (d.topic !== sandboxTopicRef.current) {
-            setCallout(null);
-          }
           sandboxTopicRef.current = d.topic;
           setSandboxTopic(d.topic);
         }
         if (payload.status === "loading") {
           setSandboxLoading(true);
           setSandboxError("");
+          showToast(`Writing ${lang} code${d.topic ? `: ${d.topic.slice(0, 32)}…` : "…"}`);
+          triggerCursorChoreography({
+            xPct: 26,
+            yPct: 36,
+            tool: "pointer",
+            label: `Writing ${lang}`,
+            durationMs: 420,
+          });
         } else if (payload.status === "error") {
           setSandboxLoading(false);
           setSandboxError(d.error || "Code generation failed");
+          cursorOverlayRef.current?.hide();
         } else {
           setSandboxLoading(false);
           setSandboxError("");
           setAutoFixingLabel(null);
           setSandboxCode(d.initialCode || "");
           setSandboxVersion((v) => v + 1);
+          triggerCursorChoreography({
+            xPct: 74,
+            yPct: 46,
+            tool: "pointer",
+            label: "Ready",
+            click: true,
+            durationMs: 450,
+          });
         }
         setViewMode("code");
       } else if (payload.tool === "annotate_whiteboard") {
-        setCallout(payload.data ? (payload.data as CalloutData) : null);
+        const nextCallout = payload.data ? (payload.data as CalloutData) : null;
+        setCallout(nextCallout);
+        if (nextCallout?.pointer) {
+          const p = nextCallout.pointer;
+          triggerCursorChoreography({
+            xPct: p.xPct,
+            yPct: p.yPct,
+            label: p.label,
+            line: p.line,
+            targetId: p.targetId,
+            targetNode: p.targetNode,
+            optionIndex: p.optionIndex,
+            tool: "pointer",
+            click: true,
+          });
+        } else if (!nextCallout) {
+          cursorOverlayRef.current?.hide();
+        }
       } else if (payload.tool === "show_quiz" && payload.data) {
-        setCallout(null);
         setQuizData(payload.data as QuizData);
         setViewMode("quiz");
+        triggerCursorChoreography({
+          xPct: 50,
+          yPct: 28,
+          tool: "pointer",
+          label: "",
+          durationMs: 380,
+        });
       } else if (payload.tool === "flashcard_saved") {
         showToast("Flashcard saved to SM-2 deck");
       }
     },
-    [generateApplet, generateManim, showToast]
+    [generateApplet, generateManim, showToast, triggerCursorChoreography]
   );
+
+  // Live animated AI cursor stream (`synap.cursor`)
+  useEffect(() => {
+    if (!room) return;
+    room.registerTextStreamHandler("synap.cursor", async (reader) => {
+      try {
+        const raw = await reader.readAll();
+        const cmd = JSON.parse(raw) as CursorCommand;
+        triggerCursorChoreography(cmd);
+      } catch {
+        // ignore malformed cursor packet
+      }
+    });
+    return () => {
+      try {
+        room.unregisterTextStreamHandler("synap.cursor");
+      } catch {
+        // ignore if room already disposed
+      }
+    };
+  }, [room, triggerCursorChoreography]);
 
   // Primary stream channel for arbitrary-size tool payloads (`synap.tool`)
   useEffect(() => {
@@ -1291,9 +1811,14 @@ function ActiveSessionUI({
           setCameraStream(stream);
         }
         room.localParticipant
-          .sendText(JSON.stringify({ source, active: true }), {
-            topic: "synap.vision.state",
-          })
+          .sendText(
+            JSON.stringify({
+              source,
+              active: true,
+              ...(source === "camera" ? { mode: cameraMode } : {}),
+            }),
+            { topic: "synap.vision.state" }
+          )
           .catch(() => {});
       } catch (err) {
         console.warn(`${source} capture cancelled or failed:`, err);
@@ -1302,8 +1827,71 @@ function ActiveSessionUI({
         else setCameraStarting(false);
       }
     },
-    [room, screenStarting, cameraStarting, stopVisionSource]
+    [room, screenStarting, cameraStarting, stopVisionSource, cameraMode]
   );
+
+  const toggleCameraMode = useCallback(() => {
+    const next = cameraMode === "study" ? "open" : "study";
+    setCameraMode(next);
+    if (cameraStreamRef.current) {
+      room.localParticipant
+        .sendText(JSON.stringify({ source: "camera", active: true, mode: next }), {
+          topic: "synap.vision.state",
+        })
+        .catch(() => {});
+    }
+    showToast(
+      next === "study"
+        ? "Camera mode: Study notes & diagrams only"
+        : "Camera mode: Open webcam"
+    );
+  }, [cameraMode, room, showToast]);
+
+  // Push-to-Talk (Spacebar hold-to-talk): prevents laptop-speaker echo & Gemini self-transcription.
+  const togglePttMode = useCallback(async () => {
+    const next = !pttEnabled;
+    setPttEnabled(next);
+    setPttHolding(false);
+    try {
+      await localParticipant.setMicrophoneEnabled(!next);
+    } catch {
+      // ignore if disconnected
+    }
+    showToast(next ? "Push-to-Talk ON — hold Space to speak" : "Push-to-Talk OFF — mic always open");
+  }, [pttEnabled, localParticipant, showToast]);
+
+  useEffect(() => {
+    if (!pttEnabled) return;
+    const isEditable = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(el && (/INPUT|TEXTAREA|SELECT/.test(el.tagName) || el.isContentEditable));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isEditable(e.target)) return;
+      e.preventDefault();
+      setPttHolding(true);
+      void localParticipant.setMicrophoneEnabled(true).catch(() => {});
+    };
+    const releaseMic = () => {
+      setPttHolding(false);
+      void localParticipant.setMicrophoneEnabled(false).catch(() => {});
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "Space") return;
+      if (isEditable(e.target)) return;
+      e.preventDefault();
+      releaseMic();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releaseMic);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseMic);
+    };
+  }, [pttEnabled, localParticipant]);
 
   useEffect(() => {
     const videoEl = screenVideoRef.current;
@@ -1457,20 +2045,28 @@ function ActiveSessionUI({
 
         const preferWhiteboard =
           reqTarget === "whiteboard" ||
-          (viewModeRef.current === "drawing" && !isScreenSharing && !isCameraOn);
+          ((viewModeRef.current === "drawing" || viewModeRef.current === "teach") &&
+            !isScreenSharing &&
+            !isCameraOn);
 
-        if (preferWhiteboard && drawingExporterRef.current) {
-          const exported = await drawingExporterRef.current();
+        if (preferWhiteboard) {
+          const exported =
+            viewModeRef.current === "teach" && teachExporterRef.current
+              ? await teachExporterRef.current()
+              : drawingExporterRef.current
+                ? await drawingExporterRef.current()
+                : null;
           if (exported?.dataUrl) {
-            await room.localParticipant.sendText(
-              JSON.stringify({
-                data: exported.dataUrl,
+            const bytes = dataUrlToJpegBytes(exported.dataUrl);
+            if (bytes && bytes.byteLength > 0) {
+              await room.localParticipant.sendBytes(bytes, {
+                topic: "synap.vision.bin",
                 mimeType: "image/jpeg",
-                source: "whiteboard",
-              }),
-              { topic: "synap.vision" }
-            );
-            return;
+                compress: false,
+                attributes: { source: "whiteboard" },
+              });
+              return;
+            }
           }
         }
 
@@ -1518,6 +2114,90 @@ function ActiveSessionUI({
     chatEnd.current?.scrollIntoView({ behavior: "smooth" });
   }, [allMessages.length, liveAgentText]);
 
+  const sendUserText = useCallback(
+    async (text: string) => {
+      const msgId = `ut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const errors: string[] = [];
+
+      // Always flush latest live whiteboard snapshot so typed questions immediately know what is on screen.
+      void sendWhiteboardSync({
+        viewMode: viewModeRef.current,
+        teachSummary: teachSummaryRef.current.slice(0, 4500),
+        teachItemCount: teachItemCountRef.current,
+        drawingSummary: sketchSummaryRef.current.slice(0, 2000),
+        drawingShapeCount: sketchCountRef.current,
+        ...(sandboxCode ? { sandboxCode: sandboxCode.slice(0, 8000), sandboxLanguage: sandboxLang } : {}),
+        ...(mermaidCode ? { mermaidCode: mermaidCode.slice(0, 6000) } : {}),
+        ...(videoId ? { videoId, videoTitle, videoChannel } : {}),
+        ...(quizData?.question ? { quizQuestion: quizData.question } : {}),
+      });
+
+      const payload = JSON.stringify({ type: "USER_TEXT", id: msgId, text });
+      const bytes = new TextEncoder().encode(payload);
+
+      if (room.state === ConnectionState.Connected) {
+        // 1) Primary: reliable single-packet data channel (`USER_TEXT` handled in agent.ts).
+        if (bytes.byteLength <= 14_000) {
+          try {
+            await room.localParticipant.publishData(bytes, { reliable: true });
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(`publishData: ${msg}`);
+            console.warn("USER_TEXT publishData failed:", err);
+          }
+        }
+
+        // 2) Secondary: dedicated text stream (`synap.user.text`).
+        try {
+          await room.localParticipant.sendText(text, { topic: "synap.user.text" });
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`sendText: ${msg}`);
+          console.warn("synap.user.text failed:", err);
+        }
+
+        // 3) Tertiary: standard LiveKit chat topic.
+        try {
+          await sendChat(text);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`sendChat: ${msg}`);
+          console.warn("sendChat failed:", err);
+        }
+      } else {
+        errors.push(`room.state=${room.state}`);
+      }
+
+      // 4) Guaranteed server-side LiveKit REST relay (bypasses browser WebRTC publisher DataChannel).
+      const relayRes = await authFetch("/api/livekit/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: room.name, type: "USER_TEXT", id: msgId, text }),
+      });
+      if (relayRes.ok) {
+        return;
+      }
+      const relayJson = (await relayRes.json().catch(() => ({}))) as { error?: string };
+      errors.push(`relay(${relayRes.status}): ${relayJson.error || "failed"}`);
+      throw new Error(errors.join(" | "));
+    },
+    [
+      room,
+      sendChat,
+      sendWhiteboardSync,
+      sandboxCode,
+      sandboxLang,
+      mermaidCode,
+      videoId,
+      videoTitle,
+      videoChannel,
+      quizData,
+    ]
+  );
+
   const sendMessage = useCallback(
     async (override?: string) => {
       const text = (override ?? chatInput).trim();
@@ -1546,84 +2226,246 @@ function ActiveSessionUI({
 
       setIsSending(true);
       try {
-        await sendChat(text);
+        await sendUserText(text);
       } catch (error) {
-        console.warn("Failed to send text to agent:", error);
+        const msg = error instanceof Error ? error.message : String(error);
+        console.warn("Failed to send text to agent:", msg);
+        showToast(`Could not send message (${msg.slice(0, 64)})`);
       } finally {
         setIsSending(false);
       }
     },
-    [chatInput, isSending, sendChat, topic]
+    [chatInput, isSending, sendUserText, showToast, topic]
   );
 
   const handleSandboxCodeChange = useCallback(
     (updatedCode: string, prevCode: string) => {
       setSandboxCode(updatedCode);
       const diffSummary = summarizeCodeDiff(prevCode, updatedCode);
-      room.localParticipant
-        .sendText(
-          JSON.stringify({
-            viewMode: "code",
-            sandboxLanguage: sandboxLang,
-            sandboxCode: updatedCode,
-            userEdited: Boolean(diffSummary),
-            diffSummary,
-          }),
-          { topic: "synap.whiteboard" }
-        )
-        .catch(() => {});
+      void sendWhiteboardSync({
+        viewMode: "code",
+        sandboxLanguage: sandboxLang,
+        sandboxCode: updatedCode,
+        userEdited: Boolean(diffSummary),
+        diffSummary,
+      });
     },
-    [room, sandboxLang]
+    [sendWhiteboardSync, sandboxLang]
   );
 
   const handleDrawingChange = useCallback(
-    (dataUrl: string, shapeCount: number) => {
-      room.localParticipant
-        .sendText(
-          JSON.stringify({
-            data: dataUrl,
+    (dataUrl: string, shapeCount: number, summary = "") => {
+      sketchCountRef.current = shapeCount;
+      if (summary) sketchSummaryRef.current = summary;
+      const bytes = dataUrl ? dataUrlToJpegBytes(dataUrl) : null;
+      if (bytes && bytes.byteLength > 0) {
+        room.localParticipant
+          .sendBytes(bytes, {
+            topic: "synap.vision.bin",
             mimeType: "image/jpeg",
-            source: "whiteboard",
-          }),
-          { topic: "synap.vision" }
-        )
-        .catch(() => {});
-      room.localParticipant
-        .sendText(
-          JSON.stringify({
-            viewMode: "drawing",
-            drawingShapeCount: shapeCount,
-          }),
-          { topic: "synap.whiteboard" }
-        )
-        .catch(() => {});
+            compress: false,
+            attributes: { source: "whiteboard", userEdited: "true" },
+          })
+          .catch(() => {});
+      }
+      void sendWhiteboardSync({
+        viewMode: "drawing",
+        drawingShapeCount: shapeCount,
+        drawingSummary: summary.slice(0, 2000),
+        userEdited: true,
+      });
     },
-    [room]
+    [room, sendWhiteboardSync]
+  );
+
+  const handleTeachUserAction = useCallback((action: BoardAction) => {
+    const env: BoardActionEnvelope = {
+      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      action,
+      author: "user",
+      createdAt: Date.now(),
+    };
+    setTeachActions((curr) => [...curr, env].slice(-360));
+    setTeachRedoStack([]);
+  }, []);
+
+  const handleTeachUndo = useCallback(() => {
+    setTeachActions((curr) => {
+      if (curr.length === 0) return curr;
+      const last = curr[curr.length - 1];
+      setTeachRedoStack((r) => [...r.slice(-39), last]);
+      return curr.slice(0, -1);
+    });
+  }, []);
+
+  const handleTeachRedo = useCallback(() => {
+    setTeachRedoStack((r) => {
+      if (r.length === 0) return r;
+      const next = r[r.length - 1];
+      setTeachActions((curr) => [...curr, next]);
+      return r.slice(0, -1);
+    });
+  }, []);
+
+  const handleTeachBoardChange = useCallback(
+    (summary: string, itemCount: number) => {
+      teachSummaryRef.current = summary;
+      teachItemCountRef.current = itemCount;
+      void sendWhiteboardSync({
+        viewMode: viewModeRef.current,
+        teachSummary: summary.slice(0, 4500),
+        teachItemCount: itemCount,
+      });
+    },
+    [sendWhiteboardSync]
+  );
+
+  // Two-way interactive whiteboard sync: whenever the student draws/writes/erases,
+  // stream a crisp JPEG snapshot + structured summary to Gemini so it reads their work automatically.
+  const handleUserBoardEdit = useCallback(
+    (dataUrl: string, summary: string, itemCount: number) => {
+      teachSummaryRef.current = summary;
+      teachItemCountRef.current = itemCount;
+      setSketchSyncStatus("syncing");
+      const syncPromise = sendWhiteboardSync({
+        viewMode: viewModeRef.current,
+        teachSummary: summary.slice(0, 4500),
+        teachItemCount: itemCount,
+        userEdited: true,
+      });
+
+      const bytes = dataUrl ? dataUrlToJpegBytes(dataUrl) : null;
+      if (bytes && bytes.byteLength > 0 && itemCount > 0) {
+        room.localParticipant
+          .sendBytes(bytes, {
+            topic: "synap.vision.bin",
+            mimeType: "image/jpeg",
+            compress: false,
+            attributes: { source: "whiteboard", userEdited: "true" },
+          })
+          .then(() => setSketchSyncStatus("synced"))
+          .catch(() => {
+            void syncPromise.then(() => setSketchSyncStatus("synced"));
+          });
+      } else {
+        void syncPromise.then(() => setSketchSyncStatus("idle"));
+      }
+
+      if (sketchSyncTimerRef.current) clearTimeout(sketchSyncTimerRef.current);
+      sketchSyncTimerRef.current = setTimeout(() => setSketchSyncStatus("idle"), 4000);
+    },
+    [room, sendWhiteboardSync]
+  );
+
+  const handleTeachCheckWork = useCallback(
+    (summary: string, snapshotDataUrl?: string) => {
+      if (snapshotDataUrl) {
+        const bytes = dataUrlToJpegBytes(snapshotDataUrl);
+        if (bytes && bytes.byteLength > 0) {
+          room.localParticipant
+            .sendBytes(bytes, {
+              topic: "synap.vision.bin",
+              mimeType: "image/jpeg",
+              compress: false,
+              attributes: {
+                source: "whiteboard",
+                prompt:
+                  "Check my steps on the Plain Whiteboard carefully. If there is a mistake, use board_draw with op='highlight' style='circle' color='red' targeting that exact item ID with a concise Socratic hint (do NOT give away the final answer). If everything looks correct, praise me and suggest the next step!",
+              },
+            })
+            .catch(() => {});
+          showToast("Sent board to tutor for Socratic review");
+          return;
+        }
+      }
+      void sendMessage(
+        `Please check my work on the Plain Whiteboard and circle any mistake in red ink with a hint:\n${summary.slice(0, 1200)}`
+      );
+    },
+    [room, showToast, sendMessage]
+  );
+
+  const handleCursorTip = useCallback((tip: CursorTipState) => {
+    cursorOverlayRef.current?.setDirectTip(tip);
+  }, []);
+
+  const handleRegisterTeachExporter = useCallback(
+    (exporter: (() => Promise<TeachBoardExport | null>) | null) => {
+      teachExporterRef.current = exporter;
+    },
+    []
+  );
+
+  const handleMermaidRenderError = useCallback(
+    (errorMsg: string, badCode: string) => {
+      const key = badCode.slice(0, 100);
+      const attempts = mermaidFixCountRef.current.get(key) ?? 0;
+      if (attempts >= 2) return;
+      mermaidFixCountRef.current.set(key, attempts + 1);
+      setAutoFixingLabel("Auto-fixing diagram syntax…");
+      void sendUserText(
+        `The Mermaid diagram failed to render (${errorMsg}). Please call show_mermaid_diagram with fixed valid Mermaid syntax (quote all special node/edge labels).`
+      )
+        .finally(() => setTimeout(() => setAutoFixingLabel(null), 1200))
+        .catch(() => setAutoFixingLabel(null));
+    },
+    [sendUserText]
+  );
+
+  const handleGeoGebraCommandError = useCallback(
+    (failedCommands: string[]) => {
+      const key = failedCommands.join("|").slice(0, 100);
+      const attempts = geogebraFixCountRef.current.get(key) ?? 0;
+      if (attempts >= 2) return;
+      geogebraFixCountRef.current.set(key, attempts + 1);
+      setAutoFixingLabel("Auto-fixing geometry command…");
+      void sendUserText(
+        `These GeoGebra commands failed: ${JSON.stringify(failedCommands)}. Please call show_geogebra_construction using valid GeoGebra syntax (Circle(A,B,C), Incircle(A,B,C), TriangleCenter(A,B,C,2)).`
+      )
+        .finally(() => setTimeout(() => setAutoFixingLabel(null), 1200))
+        .catch(() => setAutoFixingLabel(null));
+    },
+    [sendUserText]
   );
 
   const handleRegisterDrawingExporter = useCallback(
-    (exporter: (() => Promise<{ dataUrl: string; shapeCount: number } | null>) | null) => {
+    (
+      exporter:
+        | (() => Promise<{ dataUrl: string; shapeCount: number; summary?: string } | null>)
+        | null
+    ) => {
       drawingExporterRef.current = exporter;
     },
     []
   );
 
+  const handleMermaidCodeChange = useCallback(
+    (nextCode: string) => {
+      setMermaidCode(nextCode);
+      void sendWhiteboardSync({
+        viewMode: "mermaid",
+        mermaidCode: nextCode,
+        userEdited: true,
+      });
+    },
+    [sendWhiteboardSync]
+  );
+
   const handleDesmosChange = useCallback(
     (exprs: string[]) => {
-      room.localParticipant
-        .sendText(
-          JSON.stringify({
-            viewMode: "desmos",
-            desmosEquations: exprs,
-          }),
-          { topic: "synap.whiteboard" }
-        )
-        .catch(() => {});
+      void sendWhiteboardSync({
+        viewMode: "desmos",
+        desmosEquations: exprs,
+        userEdited: true,
+      });
     },
-    [room]
+    [sendWhiteboardSync]
   );
 
   const handleSandboxRetry = useCallback(() => {
+    const key = `${sandboxLang}:${sandboxTopic || topic}`;
+    codeFixCountRef.current.delete(key);
+    lastCodeErrRef.current = { msg: "", at: 0 };
     const target = sandboxTopic || topic || "interactive component";
     void sendMessage(`Please regenerate the ${sandboxLang} code for "${target}".`);
   }, [sandboxTopic, topic, sandboxLang, sendMessage]);
@@ -1646,109 +2488,187 @@ function ActiveSessionUI({
     [lastAppletArgs, generateApplet]
   );
 
+  const triggerAutoFixLabel = useCallback((label: string) => {
+    setAutoFixingLabel(label);
+    if (autoFixTimerRef.current) clearTimeout(autoFixTimerRef.current);
+    autoFixTimerRef.current = setTimeout(() => setAutoFixingLabel(null), 25_000);
+  }, []);
+
+  const handleCodePreviewOk = useCallback(() => {
+    const key = `${sandboxLang}:${sandboxTopic || topic}`;
+    codeFixCountRef.current.delete(key);
+    lastCodeErrRef.current = { msg: "", at: 0 };
+    if (autoFixTimerRef.current) {
+      clearTimeout(autoFixTimerRef.current);
+      autoFixTimerRef.current = null;
+    }
+    setAutoFixingLabel((curr) => (curr && /sandbox|code/i.test(curr) ? null : curr));
+  }, [sandboxLang, sandboxTopic, topic]);
+
   const handleCodeRuntimeError = useCallback(
     (message: string) => {
+      const now = Date.now();
+      if (lastCodeErrRef.current.msg === message && now - lastCodeErrRef.current.at < 2500) {
+        return;
+      }
+      lastCodeErrRef.current = { msg: message, at: now };
+
       const key = `${sandboxLang}:${sandboxTopic || topic}`;
       const attempts = codeFixCountRef.current.get(key) ?? 0;
-      if (attempts >= 2) return;
+      if (attempts >= 3) {
+        setAutoFixingLabel(null);
+        showToast("Code error persists — click Fix with AI to retry");
+        return;
+      }
       codeFixCountRef.current.set(key, attempts + 1);
-      setAutoFixingLabel("Auto-fixing sandbox error…");
-      void sendChat(
-        `The live ${sandboxLang} sandbox threw a runtime error: "${message}". Please call open_code_editor with mode="update" to fix it while keeping existing features intact.`
+      triggerAutoFixLabel(`Fixing ${sandboxLang} error (${attempts + 1}/3)…`);
+      showToast(`Detected code error — fixing automatically…`);
+      void sendUserText(
+        `I caught a runtime error in the live ${sandboxLang} code preview: "${message}". FIRST tell me in one short spoken sentence that you spotted the code mistake and are fixing it now. THEN immediately call open_code_editor with language="${sandboxLang}" and mode="update" to fix the bug cleanly so the preview works (no external npm packages or CSS file imports!).`
       ).catch(() => setAutoFixingLabel(null));
     },
-    [sandboxLang, sandboxTopic, topic, sendChat]
+    [sandboxLang, sandboxTopic, topic, sendUserText, showToast, triggerAutoFixLabel]
   );
 
-  const handleSaveQuizFlashcard = useCallback(
-    async (quiz: QuizData) => {
-      const answer = quiz.options[quiz.correctAnswerIndex] ?? "";
-      const back = answer ? `${answer}\n\n${quiz.explanation}` : quiz.explanation;
-      const res = await authFetch("/api/flashcards", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          front: quiz.question,
-          back,
-          topic,
-          room: room.name,
-        }),
-      });
-      if (res.ok) showToast("Quiz saved as SM-2 flashcard");
+  const handleFixCodeWithAi = useCallback(
+    (runtimeError: string) => {
+      const key = `${sandboxLang}:${sandboxTopic || topic}`;
+      codeFixCountRef.current.delete(key);
+      lastCodeErrRef.current = { msg: "", at: 0 };
+      triggerAutoFixLabel(`Fixing ${sandboxLang} error…`);
+      void sendUserText(
+        `Please fix this runtime error in the ${sandboxLang} sandbox: "${runtimeError}". Say briefly that you found the mistake and are fixing it, then call open_code_editor with language="${sandboxLang}" and mode="update" using pure runnable code (no external npm imports or CSS file imports).`
+      ).catch(() => setAutoFixingLabel(null));
     },
-    [topic, room.name, showToast]
+    [sandboxLang, sandboxTopic, topic, sendUserText, triggerAutoFixLabel]
   );
 
-  const generateFlashcardsFromNotes = useCallback(async () => {
-    const source = (
-      notesMd.trim() ||
-      summaryMd.trim() ||
-      allMessages.map((m) => `${m.role === "user" ? "You" : "AI"}: ${m.text}`).join("\n")
-    ).trim();
-    if (source.length < 20) {
-      showToast("Need a bit more session notes or chat first");
-      return;
-    }
-    setFlashcardsBusy(true);
-    try {
-      const res = await authFetch("/api/flashcards", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          generateFromNotes: source.slice(0, 14_000),
-          topic,
-          room: room.name,
-          count: 5,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { added?: number; error?: string };
-      if (!res.ok) throw new Error(data.error || "Could not generate flashcards");
-      showToast(`Added ${data.added ?? 0} flashcards to your deck`);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : "Flashcard generation failed");
-    } finally {
-      setFlashcardsBusy(false);
-    }
-  }, [notesMd, summaryMd, allMessages, topic, room.name, showToast]);
+  const exportVisualStudyCard = useCallback(
+    async (scope: "notes" | "summary") => {
+      const markdown = scope === "notes" ? notesMd.trim() : summaryMd.trim();
+      const boardSnap = teachExporterRef.current
+        ? await teachExporterRef.current().catch(() => null)
+        : null;
+      if (!markdown && !boardSnap?.dataUrl) {
+        showToast(`Generate ${scope} or draw on the whiteboard first`);
+        return;
+      }
+      setCardExportBusy(true);
+      try {
+        const pngUrl = await renderStudyCardPngDataUrl({
+          topic: topic || "Synap Study Card",
+          markdown:
+            markdown ||
+            allMessages
+              .slice(-8)
+              .map((m) => `- ${m.text}`)
+              .join("\n"),
+          snapshotDataUrl: boardSnap?.dataUrl,
+          subtitle: scope === "notes" ? "Session Notes Card" : "Session Summary Card",
+        });
+        if (!pngUrl) throw new Error("Canvas export failed");
+        const a = document.createElement("a");
+        a.href = pngUrl;
+        a.download = `${(topic || "synap-study-card").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${scope}.png`;
+        a.click();
+        showToast("Downloaded visual study card (.png)");
+      } catch {
+        showToast("Could not generate study card image");
+      } finally {
+        setCardExportBusy(false);
+      }
+    },
+    [notesMd, summaryMd, topic, allMessages, showToast]
+  );
 
   const exportStudyPack = useCallback(
-    (format: "md" | "pdf") => {
-      const input = {
-        topic,
-        room: room.name,
-        notesMd,
-        summaryMd,
-        mermaidCode: mermaidCode || undefined,
-        desmosEquations: desmosEquations.length ? desmosEquations : undefined,
-        geogebraCommands: geogebraCommands.length ? geogebraCommands : undefined,
-        sandboxLang,
-        sandboxCode: sandboxCode || undefined,
-        messages: allMessages.map((m) => ({ role: m.role, text: m.text, time: m.time })),
-      };
-      if (format === "md") {
-        const md = buildStudyPackMarkdown(input);
-        const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${(topic || "synap-study-pack").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.md`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast("Downloaded Markdown study pack");
-      } else {
-        const html = buildStudyPackPrintableHtml(input);
-        const win = window.open("", "_blank", "noopener,noreferrer");
-        if (!win) {
-          showToast("Allow popups to open printable PDF view");
-          return;
+    async (format: "md" | "pdf", scope: ExportScope = "full") => {
+      if (format === "pdf") setPdfExportBusy(true);
+      try {
+        const boardSnap = teachExporterRef.current
+          ? await teachExporterRef.current().catch(() => null)
+          : null;
+        const input = {
+          topic,
+          room: room.name,
+          scope,
+          notesMd,
+          summaryMd,
+          teachSummary: teachSummaryRef.current || undefined,
+          teachSnapshotDataUrl: boardSnap?.dataUrl,
+          teachPages: boardSnap?.pages,
+          mermaidCode: mermaidCode || undefined,
+          desmosEquations: desmosEquations.length ? desmosEquations : undefined,
+          geogebraCommands: geogebraCommands.length ? geogebraCommands : undefined,
+          sandboxLang,
+          sandboxCode: sandboxCode || undefined,
+          messages: allMessages.map((m) => ({ role: m.role, text: m.text, time: m.time })),
+        };
+        const slug = `${(topic || "synap-study-pack").toLowerCase().replace(/[^a-z0-9]+/g, "-")}${scope === "full" ? "" : `-${scope}`}`;
+        if (format === "md") {
+          const md = buildStudyPackMarkdown(input);
+          const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${slug}.md`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showToast(`Downloaded ${scope === "full" ? "study pack" : scope} (.md)`);
+        } else {
+          const html = buildStudyPackPrintableHtml(input);
+          const outcome = await printHtmlDocument(html, `${slug}.html`);
+          showToast(
+            outcome === "printed"
+              ? "Opening PDF print dialog — choose Save as PDF"
+              : "Downloaded printable HTML file"
+          );
         }
-        win.document.open();
-        win.document.write(html);
-        win.document.close();
+      } catch {
+        showToast("Could not export PDF");
+      } finally {
+        if (format === "pdf") setPdfExportBusy(false);
       }
     },
     [topic, room.name, notesMd, summaryMd, mermaidCode, desmosEquations, geogebraCommands, sandboxLang, sandboxCode, allMessages, showToast]
   );
+
+  const handleShareSession = useCallback(async () => {
+    if (shareBusy || !room.name) return;
+    setShareBusy(true);
+    try {
+      // Ensure latest state + thumbnail are saved before minting a share link.
+      await retrySessionSync();
+      const res = await authFetch("/api/share", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room: room.name }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        shareToken?: string;
+        path?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.path) {
+        showToast(data.error || "Could not create share link");
+        return;
+      }
+      if (data.shareToken) setShareToken(data.shareToken);
+      const url = `${window.location.origin}${data.path}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("Read-only share link copied");
+      } catch {
+        showToast(`Share link ready: ${data.path}`);
+      }
+      setShareCopied(true);
+      setTimeout(() => setShareCopied(false), 2000);
+    } catch {
+      showToast("Could not create share link");
+    } finally {
+      setShareBusy(false);
+    }
+  }, [shareBusy, room.name, retrySessionSync, showToast]);
 
   const handleQuizAnswer = useCallback(
     (index: number, option: string, isCorrect: boolean) => {
@@ -1960,6 +2880,22 @@ function ActiveSessionUI({
             {topic}
           </span>
           <button
+            type="button"
+            onClick={() => void handleShareSession()}
+            disabled={shareBusy}
+            className="w-11 h-11 flex items-center justify-center rounded-full bg-white border border-slate-200/80 shadow-sm hover:bg-slate-50 transition-colors text-slate-600 cursor-pointer disabled:opacity-50"
+            title={shareToken ? "Copy read-only share link" : "Create read-only share link"}
+            aria-label="Share read-only session snapshot"
+          >
+            {shareBusy ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : shareCopied ? (
+              <Check className="w-4 h-4 text-emerald-600" />
+            ) : (
+              <Share2 className="w-4 h-4" />
+            )}
+          </button>
+          <button
             className="w-11 h-11 flex items-center justify-center rounded-full bg-white border border-slate-200/80 shadow-sm hover:bg-slate-50 transition-colors text-slate-600 cursor-pointer"
             onClick={() => setSideOpen((v) => !v)}
             aria-label="Toggle sidebar"
@@ -1976,20 +2912,61 @@ function ActiveSessionUI({
             fullscreen ? "fixed inset-4 z-50" : ""
           }`}
         >
-          <div className="flex items-center justify-between p-5 border-b border-slate-100 bg-white/80 backdrop-blur-md z-10 absolute top-0 inset-x-0">
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-slate-50 flex items-center justify-center border border-slate-200/50">
-                <PenTool className="w-5 h-5 text-slate-900" />
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-slate-100 bg-white/90 backdrop-blur-md z-20 absolute top-0 inset-x-0">
+            <div className="flex items-center gap-3 shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-slate-50 flex items-center justify-center border border-slate-200/60">
+                <PenTool className="w-4 h-4 text-slate-900" />
               </div>
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900 tracking-tight">
+              <div className="hidden xl:block">
+                <h3 className="text-sm font-extrabold text-slate-900 tracking-tight leading-tight">
                   Live AI Whiteboard
                 </h3>
                 <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">
-                  {viewMode} mode
+                  {MODE_TABS.find((t) => t.id === viewMode)?.label ?? viewMode} mode
                 </p>
               </div>
-              {vizLoading && <Loader2 className="w-4 h-4 animate-spin text-slate-700 ml-3" />}
+              {appletLoading && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("html")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-bold hover:bg-indigo-100 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>
+                    Building sim…{appletProgressLines > 0 ? ` ${appletProgressLines}L` : ""}
+                  </span>
+                </button>
+              )}
+              {!appletLoading && manimLoading && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("manim")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-bold hover:bg-indigo-100 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>Rendering Manim… {manimElapsedSec}s</span>
+                </button>
+              )}
+              {!appletLoading && !manimLoading && sandboxLoading && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("code")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-bold hover:bg-indigo-100 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>Writing {sandboxLang}…</span>
+                </button>
+              )}
+              {!appletLoading && !manimLoading && !sandboxLoading && videoLoading && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("video")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-bold hover:bg-indigo-100 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>Searching YouTube…</span>
+                </button>
+              )}
               {autoFixingLabel && (
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
                   <Loader2 className="w-3 h-3 animate-spin" />
@@ -1997,18 +2974,92 @@ function ActiveSessionUI({
                 </span>
               )}
             </div>
+
+            {/* Manual mode switcher pill bar */}
+            <div className="flex-1 min-w-0 flex justify-center">
+              <div className="flex items-center gap-0.5 rounded-xl bg-slate-100/90 p-1 overflow-x-auto max-w-full border border-slate-200/60">
+                {MODE_TABS.map((m) => {
+                  const active = viewMode === m.id;
+                  const tabLoading =
+                    (m.id === "html" && appletLoading) ||
+                    (m.id === "manim" && manimLoading) ||
+                    (m.id === "code" && sandboxLoading) ||
+                    (m.id === "video" && videoLoading);
+                  const showBadge =
+                    !tabLoading &&
+                    ((m.id === "manim" && manimReadyBadge) ||
+                      (m.id === "html" && simReadyBadge) ||
+                      (m.id === "video" && videoReadyBadge)) &&
+                    !active;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setViewMode(m.id);
+                        cursorOverlayRef.current?.hide();
+                        if (m.id === "manim") setManimReadyBadge(false);
+                        if (m.id === "html") setSimReadyBadge(false);
+                        if (m.id === "video") setVideoReadyBadge(false);
+                        void sendWhiteboardSync({
+                          viewMode: m.id,
+                          ...(m.id === "teach"
+                            ? {
+                                teachSummary: teachSummaryRef.current.slice(0, 4500),
+                                teachItemCount: teachItemCountRef.current,
+                              }
+                            : {}),
+                          ...(m.id === "drawing"
+                            ? {
+                                drawingSummary: sketchSummaryRef.current.slice(0, 2000),
+                                drawingShapeCount: sketchCountRef.current,
+                              }
+                            : {}),
+                          ...(m.id === "code" && sandboxCode
+                            ? { sandboxCode: sandboxCode.slice(0, 8000), sandboxLanguage: sandboxLang }
+                            : {}),
+                          ...(m.id === "mermaid" ? { mermaidCode } : {}),
+                          ...(m.id === "video" && videoId
+                            ? { videoId, videoTitle, videoChannel }
+                            : {}),
+                        });
+                      }}
+                      className={`relative px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer shrink-0 inline-flex items-center gap-1 ${
+                        active
+                          ? "bg-white text-slate-950 shadow-xs"
+                          : "text-slate-500 hover:text-slate-900"
+                      }`}
+                    >
+                      {tabLoading && <Loader2 className="w-2.5 h-2.5 animate-spin text-indigo-600" />}
+                      {m.label}
+                      {showBadge && (
+                        <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-indigo-500 ring-2 ring-white" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <button
               onClick={() => setFullscreen((f) => !f)}
-              className="w-9 h-9 rounded-xl border border-slate-200 bg-white flex items-center justify-center text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
+              className="w-9 h-9 rounded-xl border border-slate-200 bg-white flex items-center justify-center text-slate-500 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
               aria-label="Toggle whiteboard fullscreen"
             >
               {fullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
+            {(vizLoading || Boolean(autoFixingLabel)) && (
+              <div className="absolute bottom-0 inset-x-0 h-[2.5px] bg-indigo-100/80 overflow-hidden pointer-events-none">
+                <div className="synap-progress-bar h-full w-2/5 rounded-full bg-gradient-to-r from-indigo-500 via-sky-500 to-indigo-500" />
+              </div>
+            )}
           </div>
 
           <div
-            className={`flex-1 overflow-auto flex items-center justify-center bg-slate-50 pt-24 pb-6 relative min-h-0 ${
-              viewMode === "code" ? "px-4 sm:px-5" : "p-8 pt-28 pb-8"
+            className={`flex-1 overflow-auto flex items-center justify-center bg-slate-50 pt-20 pb-4 relative min-h-0 ${
+              viewMode === "code" || viewMode === "teach" || viewMode === "drawing"
+                ? "px-3 sm:px-4"
+                : "p-6 pt-22 pb-5"
             }`}
           >
             <AnimatePresence>
@@ -2025,7 +3076,7 @@ function ActiveSessionUI({
                 >
                   <div className="flex items-start justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
-                      <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <Compass className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                       <h4 className="text-xs font-extrabold tracking-tight text-white truncate">
                         {callout.title}
                       </h4>
@@ -2076,35 +3127,36 @@ function ActiveSessionUI({
             </AnimatePresence>
 
             <div
-              className={`w-full h-full border-2 border-dashed border-slate-200 rounded-[24px] flex items-center justify-center bg-white relative shadow-sm min-h-0 min-w-0 ${
-                viewMode === "code" ? "p-3 sm:p-4" : "p-8 overflow-hidden"
+              ref={whiteboardStageRef}
+              className={`w-full h-full border border-slate-200/90 rounded-[24px] flex items-center justify-center bg-white relative shadow-sm min-h-0 min-w-0 overflow-hidden ${
+                viewMode === "code" || viewMode === "teach" || viewMode === "drawing"
+                  ? "p-2 sm:p-3"
+                  : "p-5"
               }`}
             >
-              {/* Live AI Laser Pointer / Spotlight */}
-              {callout?.pointer && callout.pointer.target !== "code" && (
-                <motion.div
-                  key={`${callout.pointer.xPct}-${callout.pointer.yPct}-${callout.pointer.label || ""}`}
-                  initial={{ opacity: 0, scale: 0.7 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
-                  style={{
-                    left: `${Math.min(96, Math.max(4, callout.pointer.xPct))}%`,
-                    top: `${Math.min(94, Math.max(6, callout.pointer.yPct))}%`,
-                  }}
-                >
-                  <span className="relative flex h-6 w-6">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-6 w-6 bg-rose-500/25 border-2 border-rose-500 items-center justify-center">
-                      <span className="w-2 h-2 rounded-full bg-rose-600" />
-                    </span>
-                  </span>
-                  {callout.pointer.label && (
-                    <span className="mt-1 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-bold shadow-md whitespace-nowrap">
-                      {callout.pointer.label}
-                    </span>
-                  )}
-                </motion.div>
+              {/* Unified Live Animated AI Cursor Choreographer across ALL modes */}
+              <AgentCursorOverlay
+                ref={cursorOverlayRef}
+                stageRef={whiteboardStageRef}
+                command={cursorCmd}
+              />
+              {viewMode === "teach" && (
+                <TeachBoard
+                  envelopes={teachActions}
+                  hydratedCount={teachHydratedCount}
+                  stageRef={whiteboardStageRef}
+                  onUserAction={handleTeachUserAction}
+                  onUserBoardEdit={handleUserBoardEdit}
+                  sketchSyncStatus={sketchSyncStatus}
+                  onUndo={handleTeachUndo}
+                  onRedo={handleTeachRedo}
+                  canUndo={teachActions.length > 0}
+                  canRedo={teachRedoStack.length > 0}
+                  onCursorTip={handleCursorTip}
+                  onBoardStateChange={handleTeachBoardChange}
+                  onCheckWork={handleTeachCheckWork}
+                  onRegisterExporter={handleRegisterTeachExporter}
+                />
               )}
               {viewMode === "desmos" && (
                 <DesmosRenderer equations={desmosEquations} onExpressionsChange={handleDesmosChange} />
@@ -2128,7 +3180,28 @@ function ActiveSessionUI({
                         )}
                       </div>
                     )}
-                    <div className="flex-1 min-h-0">
+                    <div className="relative flex-1 min-h-0">
+                      {appletLoading && (
+                        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[90%] px-4 py-2 rounded-2xl bg-slate-900/92 backdrop-blur-md text-white shadow-xl border border-white/10 flex flex-col gap-1.5 min-w-[240px]">
+                          <div className="flex items-center gap-2 text-xs font-semibold">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-300 shrink-0" />
+                            <span className="truncate">
+                              Updating simulation
+                              {lastAppletArgs?.topic ? `: ${lastAppletArgs.topic}` : "…"}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-3 text-[10px] text-slate-300 font-mono tabular-nums">
+                            <span>
+                              {appletProgressLines > 0
+                                ? `${appletProgressLines} lines streamed`
+                                : "Starting stream…"}
+                            </span>
+                          </div>
+                          <div className="h-1 w-full rounded-full bg-white/15 overflow-hidden">
+                            <div className="synap-progress-bar h-full w-2/5 rounded-full bg-indigo-400" />
+                          </div>
+                        </div>
+                      )}
                       <HTMLAppletRenderer
                         htmlCode={htmlAppletCode}
                         onRuntimeError={handleAppletRuntimeError}
@@ -2153,16 +3226,65 @@ function ActiveSessionUI({
                       </button>
                     )}
                   </div>
+                ) : appletLoading ? (
+                  <div className="flex flex-col items-center justify-center text-slate-600 gap-4 p-8 w-full max-w-sm text-center">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 shadow-xs">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="font-semibold text-sm text-slate-900">
+                        Building interactive simulation…
+                      </p>
+                      {lastAppletArgs?.topic && (
+                        <p className="text-xs text-slate-500 line-clamp-2">
+                          {lastAppletArgs.topic}
+                        </p>
+                      )}
+                    </div>
+                    <div className="w-full space-y-1.5">
+                      <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                        <div className="synap-progress-bar h-full w-2/5 rounded-full bg-slate-900" />
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        {appletProgressLines > 0
+                          ? `${appletProgressLines} lines streamed`
+                          : "Compiling scene & controls…"}
+                      </p>
+                    </div>
+                  </div>
                 ) : (
-                  <div className="flex flex-col items-center justify-center text-slate-400 gap-4">
-                    <Loader2 className="w-12 h-12 animate-spin text-indigo-500" />
-                    <p className="font-bold tracking-widest uppercase text-xs">
-                      Compiling Simulation…
-                      {appletProgressLines > 0 ? ` (${appletProgressLines} lines streamed)` : ""}
+                  <div className="flex flex-col items-center justify-center text-center p-8 gap-3">
+                    <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center text-slate-600">
+                      <PlaySquare className="w-5 h-5" strokeWidth={1.75} />
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900">No simulation yet</p>
+                    <p className="text-xs text-slate-500 max-w-sm">
+                      Ask for any 2D/3D scene, physics lab, chart, or interactive visualizer.
                     </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void sendMessage("Create an interactive 2D landscape scene with mountains, river, and trees")
+                      }
+                      className="mt-1 px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-black transition-colors cursor-pointer"
+                    >
+                      Try a landscape simulation
+                    </button>
                   </div>
                 ))}
-              {viewMode === "video" && <VideoRenderer videoId={videoId} />}
+              {viewMode === "video" && (
+                <VideoRenderer
+                  videoId={videoId}
+                  videoTitle={videoTitle}
+                  videoChannel={videoChannel}
+                  loading={videoLoading}
+                  searchQuery={videoQuery}
+                  searchResults={videoResults}
+                  searchError={videoError}
+                  onSearch={(q) => void searchYouTube(q)}
+                  onSelectVideoId={handleSelectVideo}
+                />
+              )}
               {viewMode === "manim" &&
                 (manimVideoUrl ? (
                   <ManimRenderer videoUrl={manimVideoUrl} />
@@ -2184,19 +3306,60 @@ function ActiveSessionUI({
                       </button>
                     )}
                   </div>
+                ) : manimLoading ? (
+                  <div className="flex flex-col items-center justify-center text-slate-600 gap-4 p-8 w-full max-w-sm text-center">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 shadow-xs">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="font-semibold text-sm text-slate-900">
+                        Rendering Manim animation…
+                      </p>
+                      {lastManimTopic && (
+                        <p className="text-xs text-slate-500 line-clamp-2">{lastManimTopic}</p>
+                      )}
+                    </div>
+                    <div className="w-full space-y-1.5">
+                      <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                        <div className="synap-progress-bar h-full w-2/5 rounded-full bg-slate-900" />
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        {manimElapsedSec}s elapsed · typically 15–35s
+                      </p>
+                    </div>
+                  </div>
                 ) : (
-                  <div className="flex flex-col items-center justify-center text-slate-400 gap-4">
-                    <Loader2 className="w-12 h-12 animate-spin text-indigo-500" />
-                    <p className="font-bold tracking-widest uppercase text-xs">
-                      Rendering Manim animation… (~10-35s)
+                  <div className="flex flex-col items-center justify-center text-center p-8 gap-3">
+                    <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center text-slate-600">
+                      <Film className="w-5 h-5" strokeWidth={1.75} />
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900">No animation rendered yet</p>
+                    <p className="text-xs text-slate-500 max-w-sm">
+                      Ask for a math or algorithm animation to render a crisp MP4 clip.
                     </p>
+                    <button
+                      type="button"
+                      onClick={() => void sendMessage("Animate the Pythagorean theorem with Manim")}
+                      className="mt-1 px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-black transition-colors cursor-pointer"
+                    >
+                      Animate Pythagorean theorem
+                    </button>
                   </div>
                 ))}
               {viewMode === "mermaid" && (
-                <MermaidRenderer code={mermaidCode} className="w-full h-full" />
+                <MermaidRenderer
+                  code={mermaidCode}
+                  className="w-full h-full"
+                  onRenderError={handleMermaidRenderError}
+                  onCodeChange={handleMermaidCodeChange}
+                />
               )}
               {viewMode === "geogebra" && (
-                <GeoGebraRenderer commands={geogebraCommands} appName={geogebraApp} />
+                <GeoGebraRenderer
+                  commands={geogebraCommands}
+                  appName={geogebraApp}
+                  onCommandError={handleGeoGebraCommandError}
+                />
               )}
               {viewMode === "code" && (
                 <CodeSandbox
@@ -2211,18 +3374,39 @@ function ActiveSessionUI({
                   onRetry={handleSandboxRetry}
                   onCodeChange={handleSandboxCodeChange}
                   onRuntimeError={handleCodeRuntimeError}
+                  onPreviewOk={handleCodePreviewOk}
+                  onFixWithAi={handleFixCodeWithAi}
                 />
               )}
-              {viewMode === "quiz" && quizData && (
-                <QuizRenderer
-                  key={quizData.question}
-                  quiz={quizData}
-                  onAnswer={handleQuizAnswer}
-                  onSaveFlashcard={handleSaveQuizFlashcard}
-                />
-              )}
+              {viewMode === "quiz" &&
+                (quizData ? (
+                  <QuizRenderer
+                    key={quizData.question}
+                    quiz={quizData}
+                    onAnswer={handleQuizAnswer}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-center p-8 gap-3">
+                    <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center text-slate-600">
+                      <HelpCircle className="w-5 h-5" strokeWidth={1.75} />
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900">No quiz active</p>
+                    <p className="text-xs text-slate-500 max-w-sm">
+                      Ask for a quick multiple-choice check anytime to test your understanding.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void sendMessage(`Quiz me on ${topic || "what we are learning"}`)}
+                      className="mt-1 px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-black transition-colors cursor-pointer"
+                    >
+                      Start a quick quiz
+                    </button>
+                  </div>
+                ))}
               {viewMode === "drawing" && (
                 <DrawingBoard
+                  roomKey={room.name}
+                  aiBatch={sketchBatch}
                   onDrawingChange={handleDrawingChange}
                   onRegisterExporter={handleRegisterDrawingExporter}
                 />
@@ -2291,80 +3475,67 @@ function ActiveSessionUI({
             </motion.div>
           )}
 
-          {/* Floating Local Video PiP (compact pill when camera off; expands when Camera is enabled) */}
-          <motion.div
-            ref={pipContainerRef}
-            drag
-            dragMomentum={false}
-            className={`absolute bottom-5 left-8 cursor-grab active:cursor-grabbing overflow-hidden z-50 group ${
-              isCameraOn
-                ? "w-44 h-32 bg-black rounded-2xl shadow-xl ring-2 ring-slate-700"
-                : "px-3 py-1.5 bg-[#0f172a]/90 rounded-full shadow-md ring-1 ring-slate-700/80 backdrop-blur-md"
-            }`}
-          >
-            {isCameraOn ? (
-              <>
-                <video
-                  ref={cameraVideoRef}
-                  autoPlay
-                  muted
-                  playsInline
-                  onLoadedData={() => {
-                    if (!cameraAutoPaused && !isScreenWatching) {
-                      void captureAndSendVision("camera", undefined, true);
-                    }
+          {/* Floating Local Video PiP (shown only while Camera is on so it never covers board controls) */}
+          {isCameraOn && (
+            <motion.div
+              ref={pipContainerRef}
+              drag
+              dragMomentum={false}
+              className="absolute bottom-16 left-8 cursor-grab active:cursor-grabbing overflow-hidden z-50 group w-44 h-32 bg-black rounded-2xl shadow-xl ring-2 ring-slate-700"
+            >
+              <video
+                ref={cameraVideoRef}
+                autoPlay
+                muted
+                playsInline
+                onLoadedData={() => {
+                  if (!cameraAutoPaused && !isScreenWatching) {
+                    void captureAndSendVision("camera", undefined, true);
+                  }
+                }}
+                className="w-full h-full object-cover pointer-events-none -scale-x-100"
+              />
+              <div className="absolute inset-x-1.5 bottom-1.5 flex items-center justify-between gap-1">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void captureAndSendVision(
+                      "camera",
+                      "Look at what I am showing on camera and help me with it.",
+                      true
+                    );
                   }}
-                  className="w-full h-full object-cover pointer-events-none -scale-x-100"
-                />
-                <div className="absolute inset-x-1.5 bottom-1.5 flex items-center justify-between gap-1">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void captureAndSendVision(
-                        "camera",
-                        "Look at what I am showing on camera and help me with it.",
-                        true
-                      );
-                    }}
-                    disabled={sendingVision}
-                    className="px-2 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-white text-[9px] font-bold flex items-center gap-1 cursor-pointer backdrop-blur-md"
-                    title="Send snapshot to Synap AI immediately"
-                  >
-                    <Camera className="w-2.5 h-2.5" />
-                    {sendingVision ? "Sending…" : "Show AI"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setCameraAutoPaused((p) => !p);
-                    }}
-                    className={`px-1.5 py-1 rounded-lg text-[9px] font-bold flex items-center gap-1 cursor-pointer backdrop-blur-md ${
-                      isCameraWatching
-                        ? "bg-emerald-500/90 text-white"
-                        : "bg-black/60 text-slate-200"
-                    }`}
-                    title={
-                      isScreenWatching
-                        ? "Camera auto-stream yields while Screen Share is actively watching"
-                        : "Continuously sync camera frames for real-time voice interaction"
-                    }
-                  >
-                    <Eye className="w-2.5 h-2.5" />
-                    {isCameraWatching ? "Live" : "Paused"}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <div className="flex items-center gap-2 pointer-events-none">
-                <VideoOff className="w-3.5 h-3.5 text-slate-400" />
-                <p className="text-[9px] text-slate-300 font-bold uppercase tracking-[0.16em]">
-                  Camera Off
-                </p>
+                  disabled={sendingVision}
+                  className="px-2 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-white text-[9px] font-bold flex items-center gap-1 cursor-pointer backdrop-blur-md"
+                  title="Send snapshot to Synap AI immediately"
+                >
+                  <Camera className="w-2.5 h-2.5" />
+                  {sendingVision ? "Sending…" : "Show AI"}
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCameraAutoPaused((p) => !p);
+                  }}
+                  className={`px-1.5 py-1 rounded-lg text-[9px] font-bold flex items-center gap-1 cursor-pointer backdrop-blur-md ${
+                    isCameraWatching
+                      ? "bg-emerald-500/90 text-white"
+                      : "bg-black/60 text-slate-200"
+                  }`}
+                  title={
+                    isScreenWatching
+                      ? "Camera auto-stream yields while Screen Share is actively watching"
+                      : "Continuously sync camera frames for real-time voice interaction"
+                  }
+                >
+                  <Eye className="w-2.5 h-2.5" />
+                  {isCameraWatching ? "Live" : "Paused"}
+                </button>
               </div>
-            )}
-          </motion.div>
+            </motion.div>
+          )}
         </div>
 
         {/* Right sidebar */}
@@ -2411,9 +3582,17 @@ function ActiveSessionUI({
                       <div className="flex flex-col items-start">
                         <div className="max-w-[85%] rounded-[24px] rounded-tl-[6px] px-5 py-4 shadow-sm bg-white border border-indigo-200/80 text-slate-800">
                           <div className="prose prose-sm max-w-none prose-p:my-1 text-slate-800">
-                            <ReactMarkdown>{liveAgentText}</ReactMarkdown>
+                            <MathMarkdown>{liveAgentText}</MathMarkdown>
                           </div>
                           <p className="text-[10px] mt-2 font-bold text-indigo-400">Speaking…</p>
+                        </div>
+                      </div>
+                    )}
+                    {!liveAgentText && voiceAssistant.state === "thinking" && (
+                      <div className="flex flex-col items-start">
+                        <div className="rounded-[24px] rounded-tl-[6px] px-4 py-3 shadow-sm bg-white border border-slate-200/80 inline-flex items-center gap-2 text-xs text-slate-500">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                          <span>Thinking…</span>
                         </div>
                       </div>
                     )}
@@ -2428,33 +3607,38 @@ function ActiveSessionUI({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => void generateFlashcardsFromNotes()}
-                          disabled={flashcardsBusy}
-                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
-                          title="Auto-generate SM-2 flashcards from notes or chat"
+                          onClick={() => void exportVisualStudyCard("notes")}
+                          disabled={cardExportBusy}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                          title="Download visual study card image (.png)"
                         >
-                          {flashcardsBusy ? (
+                          {cardExportBusy ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
                           ) : (
-                            <BookmarkPlus className="w-3 h-3" />
+                            <ImageIcon className="w-3 h-3" />
                           )}
-                          Cards
+                          Card
                         </button>
                         <button
                           type="button"
-                          onClick={() => exportStudyPack("md")}
+                          onClick={() => void exportStudyPack("md", "notes")}
                           className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-                          title="Download Study Pack (.md)"
+                          title="Download Notes (.md)"
                         >
                           <Download className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => exportStudyPack("pdf")}
-                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-                          title="Print / Save Study Pack PDF"
+                          onClick={() => void exportStudyPack("pdf", "notes")}
+                          disabled={pdfExportBusy}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                          title="Save Notes & Whiteboard PDF"
                         >
-                          <Printer className="w-3 h-3" />
+                          {pdfExportBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Printer className="w-3 h-3" />
+                          )}
                         </button>
                         <button
                           type="button"
@@ -2473,7 +3657,7 @@ function ActiveSessionUI({
                     </div>
                     {notesMd ? (
                       <div className="prose prose-sm max-w-none prose-headings:mt-3 prose-headings:mb-2 prose-li:my-0.5 text-slate-800 bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm">
-                        <ReactMarkdown>{notesMd}</ReactMarkdown>
+                        <MathMarkdown>{notesMd}</MathMarkdown>
                       </div>
                     ) : (
                       <div className="text-center py-10 text-slate-400">
@@ -2494,17 +3678,37 @@ function ActiveSessionUI({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => exportStudyPack("md")}
+                          onClick={() => void exportVisualStudyCard("summary")}
+                          disabled={cardExportBusy}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                          title="Download visual study card image (.png)"
+                        >
+                          {cardExportBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ImageIcon className="w-3 h-3" />
+                          )}
+                          Card
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void exportStudyPack("md", "summary")}
                           className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
                         >
                           <Download className="w-3 h-3" /> .md
                         </button>
                         <button
                           type="button"
-                          onClick={() => exportStudyPack("pdf")}
-                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          onClick={() => void exportStudyPack("pdf", "summary")}
+                          disabled={pdfExportBusy}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                         >
-                          <Printer className="w-3 h-3" /> PDF
+                          {pdfExportBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Printer className="w-3 h-3" />
+                          )}{" "}
+                          PDF
                         </button>
                         <button
                           type="button"
@@ -2523,7 +3727,7 @@ function ActiveSessionUI({
                     </div>
                     {summaryMd ? (
                       <div className="prose prose-sm max-w-none prose-p:my-2 text-slate-800 bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm">
-                        <ReactMarkdown>{summaryMd}</ReactMarkdown>
+                        <MathMarkdown>{summaryMd}</MathMarkdown>
                       </div>
                     ) : (
                       <div className="text-center py-10 text-slate-400">
@@ -2625,12 +3829,12 @@ function ActiveSessionUI({
                                     onClick={() => void attachUploadToAgent(u)}
                                     className="mt-2 inline-flex items-center gap-1.5 text-[10px] font-bold px-3 py-1.5 rounded-lg bg-indigo-500 text-white hover:bg-indigo-600 transition-colors cursor-pointer"
                                   >
-                                    <Sparkles className="w-3 h-3" /> Ask AI about this
+                                    <Paperclip className="w-3 h-3" /> Ask AI about this
                                   </button>
                                 )}
                                 {u.attachedToAgent && (
                                   <span className="badge badge-success text-[10px] mt-2 inline-flex items-center gap-1">
-                                    <Sparkles className="w-3 h-3" /> Attached to AI
+                                    <CheckCircle2 className="w-3 h-3" /> Attached to AI
                                   </span>
                                 )}
                                 {u.aiStatus === "error" && (
@@ -2668,10 +3872,10 @@ function ActiveSessionUI({
                       </p>
                       <div className="flex flex-wrap gap-2">
                         {[
-                          "Animate the Pythagorean theorem",
+                          "Teach me quadratic equations step by step",
+                          "Draw how TCP 3-way handshake works",
                           "Build me a React todo app",
-                          "Show a sine wave from a unit circle",
-                          "Visualize bubble sort",
+                          "Explain binary search with a table",
                         ].map((prompt) => (
                           <button
                             key={prompt}
@@ -2720,21 +3924,44 @@ function ActiveSessionUI({
       </div>
 
       {/* Floating Bottom Dock */}
-      <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-2 p-2 bg-white/70 backdrop-blur-3xl border border-white/40 rounded-[28px] shadow-[0_20px_50px_rgba(0,0,0,0.1)] z-50 ring-1 ring-black/5">
-        <div className="flex items-center gap-2 bg-black/5 rounded-[22px] p-1">
+      <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-2 p-2 bg-white/75 backdrop-blur-3xl border border-white/50 rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.1)] z-50 ring-1 ring-black/5">
+        <div className="flex items-center gap-1.5 bg-slate-900/[0.045] rounded-full p-1">
           <TrackToggle
             source={Track.Source.Microphone}
-            className="w-11 h-11 rounded-[18px] border-0 flex items-center justify-center transition-all cursor-pointer bg-white text-slate-700 hover:bg-slate-50 data-[state=off]:bg-red-500 data-[state=off]:text-white shadow-sm"
+            className="w-11 h-11 rounded-full border-0 flex items-center justify-center transition-all cursor-pointer bg-white text-slate-700 hover:bg-slate-50 data-[state=off]:bg-red-500 data-[state=off]:text-white shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 focus-visible:ring-offset-1"
           />
 
-          <div className="h-11 min-w-[140px] px-4 rounded-[18px] bg-white/50 flex items-center justify-center gap-2 transition-all">
+          <button
+            type="button"
+            onClick={() => void togglePttMode()}
+            title={
+              pttEnabled
+                ? "Push-to-Talk ON — hold Space to talk (click to switch to open mic)"
+                : "Enable Push-to-Talk (hold Space to speak & stop speaker echo)"
+            }
+            aria-pressed={pttEnabled}
+            className={`h-11 px-3.5 rounded-full inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 focus-visible:ring-offset-1 ${
+              pttHolding
+                ? "bg-emerald-500 text-white shadow-sm shadow-emerald-500/25 border border-emerald-400/50"
+                : pttEnabled
+                  ? "bg-indigo-50 text-indigo-700 border border-indigo-200/90 shadow-xs hover:bg-indigo-100/80"
+                  : "bg-white/65 border border-transparent text-slate-600 hover:bg-white"
+            }`}
+          >
+            <Mic className={`w-3.5 h-3.5 ${pttHolding ? "animate-pulse" : ""}`} />
+            <span className="hidden sm:inline whitespace-nowrap">
+              {pttHolding ? "Live" : pttEnabled ? "Space" : "PTT"}
+            </span>
+          </button>
+
+          <div className="h-11 min-w-[138px] px-4 rounded-full bg-white/60 flex items-center justify-center gap-2 transition-all">
             <AgentStatusIndicator isMicMuted={isMicMuted} />
           </div>
 
           {voiceAssistant.state === "speaking" && (
             <button
               onClick={() => void stopAgentSpeaking()}
-              className="w-11 h-11 rounded-[18px] border-0 flex items-center justify-center transition-all cursor-pointer bg-orange-500 text-white hover:bg-orange-600 shadow-sm animate-pulse"
+              className="w-11 h-11 rounded-full border-0 flex items-center justify-center transition-all cursor-pointer bg-orange-500 text-white hover:bg-orange-600 shadow-sm animate-pulse focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-400/50"
               title="Stop AI from speaking"
             >
               <Square className="w-4 h-4 fill-current" />
@@ -2742,16 +3969,16 @@ function ActiveSessionUI({
           )}
         </div>
 
-        <div className="w-[1px] h-6 bg-black/10 mx-1" />
+        <div className="w-[1px] h-6 bg-black/10 mx-0.5" />
 
         <button
           type="button"
           onClick={() => void toggleVisionSource("camera")}
           disabled={cameraStarting}
-          className={`w-11 h-11 rounded-[22px] border-0 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-60 ${
+          className={`w-11 h-11 rounded-full border-0 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 ${
             isCameraOn
               ? "bg-indigo-600 text-white hover:bg-indigo-700"
-              : "bg-white/50 text-slate-700 hover:bg-white"
+              : "bg-white/60 text-slate-700 hover:bg-white"
           }`}
           title={
             isCameraOn
@@ -2769,6 +3996,25 @@ function ActiveSessionUI({
             <VideoOff className="w-4 h-4" />
           )}
         </button>
+
+        {isCameraOn && (
+          <button
+            type="button"
+            onClick={toggleCameraMode}
+            title={
+              cameraMode === "study"
+                ? "Study Notes mode: Synap reads paper/diagrams only (click for Open Cam)"
+                : "Open Cam mode: Synap sees everything (click for Study Notes only)"
+            }
+            className={`h-11 px-3 rounded-[22px] border text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer shadow-sm whitespace-nowrap ${
+              cameraMode === "study"
+                ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                : "bg-white/70 border-slate-200 text-slate-700 hover:bg-white"
+            }`}
+          >
+            {cameraMode === "study" ? "Study Notes" : "Open Cam"}
+          </button>
+        )}
 
         <button
           type="button"

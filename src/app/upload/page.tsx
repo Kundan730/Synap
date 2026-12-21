@@ -4,11 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   AlertTriangle,
+  BookOpen,
   Brain,
   CheckCircle2,
   FileText,
   RefreshCw,
-  Sparkles,
   Upload,
   X,
 } from "lucide-react";
@@ -382,7 +382,7 @@ export default function UploadPage() {
                       href={`/session?topic=${encodeURIComponent(f.title ?? f.name)}&room=${encodeURIComponent(`lab-${(f.uploadId ?? f.id).replace(/[^a-zA-Z0-9_-]/g, "").slice(-8)}-doc`)}${f.uploadId ? `&uploadId=${encodeURIComponent(f.uploadId)}` : ""}`}
                       className="btn-primary mt-4 text-xs px-4 py-2 no-underline inline-flex"
                     >
-                      <Sparkles className="w-3.5 h-3.5" /> Learn the whole document
+                      <BookOpen className="w-3.5 h-3.5" /> Learn the whole document
                     </Link>
                   </div>
                 )}

@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { BookmarkPlus, Check, CheckCircle2, XCircle } from "lucide-react";
+import { BookmarkPlus, Check, CheckCircle2, Lightbulb, XCircle } from "lucide-react";
+import MathMarkdown from "@/components/MathMarkdown";
 
 export type QuizData = {
   question: string;
@@ -32,13 +33,32 @@ function QuizCard({
       ? quiz.correctAnswerIndex
       : -1;
 
-  const handleSelect = (idx: number) => {
+  const handleSelect = useCallback(
+    (idx: number) => {
+      if (showResult || idx < 0 || idx >= quiz.options.length) return;
+      setSelectedIdx(idx);
+      setShowResult(true);
+      const isCorrect = safeCorrectIdx >= 0 && idx === safeCorrectIdx;
+      onAnswer?.(idx, quiz.options[idx] ?? "", isCorrect);
+    },
+    [showResult, quiz.options, safeCorrectIdx, onAnswer]
+  );
+
+  useEffect(() => {
     if (showResult) return;
-    setSelectedIdx(idx);
-    setShowResult(true);
-    const isCorrect = safeCorrectIdx >= 0 && idx === safeCorrectIdx;
-    onAnswer?.(idx, quiz.options[idx] ?? "", isCorrect);
-  };
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && /INPUT|TEXTAREA|SELECT/.test(target.tagName)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const num = Number(e.key);
+      if (num >= 1 && num <= quiz.options.length) {
+        e.preventDefault();
+        handleSelect(num - 1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showResult, quiz.options.length, handleSelect]);
 
   const handleSave = async () => {
     if (!onSaveFlashcard || saving || saved) return;
@@ -55,7 +75,9 @@ function QuizCard({
     <div className="w-full max-w-2xl mx-auto p-8 bg-white rounded-[24px] shadow-sm border border-slate-200 relative overflow-hidden">
       <div className="absolute top-0 left-0 w-full h-2 bg-gradient-to-r from-indigo-500 to-purple-500" />
       <div className="flex items-start justify-between gap-4 mt-2 mb-8">
-        <h2 className="text-2xl font-bold text-slate-800 leading-tight">{quiz.question}</h2>
+        <div className="text-2xl font-bold text-slate-800 leading-tight prose prose-lg max-w-none prose-p:m-0">
+          <MathMarkdown>{quiz.question}</MathMarkdown>
+        </div>
         {onSaveFlashcard && (
           <button
             type="button"
@@ -98,11 +120,17 @@ function QuizCard({
             <button
               key={idx}
               type="button"
+              data-quiz-option={idx}
               onClick={() => handleSelect(idx)}
               disabled={showResult}
               className={btnClass}
             >
-              <span className="font-medium text-lg">{opt}</span>
+              <span className="flex items-center gap-3 font-medium text-lg [&>p]:m-0">
+                <span className="w-6 h-6 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-500 flex items-center justify-center shrink-0">
+                  {idx + 1}
+                </span>
+                <MathMarkdown>{opt}</MathMarkdown>
+              </span>
               {showResult && isCorrect && <CheckCircle2 className="w-7 h-7 text-emerald-500 shrink-0" />}
               {showResult && isSelected && !isCorrect && (
                 <XCircle className="w-7 h-7 text-rose-500 shrink-0" />
@@ -119,9 +147,11 @@ function QuizCard({
           className="mt-8 p-6 bg-slate-50 rounded-xl border border-slate-200"
         >
           <h3 className="font-bold text-slate-700 mb-2 flex items-center gap-2">
-            <span className="text-xl">💡</span> Explanation
+            <Lightbulb className="w-4 h-4 text-amber-500" /> Explanation
           </h3>
-          <p className="text-slate-600 leading-relaxed text-base">{quiz.explanation}</p>
+          <div className="text-slate-600 leading-relaxed text-base prose max-w-none prose-p:m-0">
+            <MathMarkdown>{quiz.explanation}</MathMarkdown>
+          </div>
         </motion.div>
       )}
     </div>

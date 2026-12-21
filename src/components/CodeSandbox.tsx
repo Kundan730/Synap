@@ -21,7 +21,9 @@ function buildPreviewDoc(code: string, language: string): string {
 <script>
 (function(){
   var sent = 0;
+  var hadError = false;
   function sendErr(msg, line) {
+    hadError = true;
     var text = String(msg || 'Runtime error');
     var box = document.getElementById('__synap_err');
     if (!box) {
@@ -34,10 +36,20 @@ function buildPreviewDoc(code: string, language: string): string {
     if (sent < 2 && window.parent && window.parent !== window) {
       sent += 1;
       try {
-        window.parent.postMessage({ source: 'synap-sandbox', type: 'RUNTIME_ERROR', message: text.slice(0, 300) }, '*');
+        window.parent.postMessage({ source: 'synap-sandbox', type: 'RUNTIME_ERROR', message: (text + (line ? ' (line ' + line + ')' : '')).slice(0, 320) }, '*');
       } catch (_e) {}
     }
   }
+  window.__synapSendErr = sendErr;
+  window.__synapMarkOk = function() {
+    setTimeout(function() {
+      if (!hadError && window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage({ source: 'synap-sandbox', type: 'PREVIEW_OK' }, '*');
+        } catch (_e) {}
+      }
+    }, 450);
+  };
   window.onerror = function(msg, _url, line) { sendErr(msg, line); return false; };
   window.addEventListener('unhandledrejection', function(e) {
     var r = e && e.reason;
@@ -48,10 +60,11 @@ function buildPreviewDoc(code: string, language: string): string {
 
   if (language === "html") {
     const raw = code || "";
+    const okPing = '<script>window.addEventListener("load",function(){if(window.__synapMarkOk)window.__synapMarkOk();});</script>';
     if (/<\/body>/i.test(raw)) {
-      return raw.replace(/<\/body>/i, () => `${errBridge}\n</body>`);
+      return raw.replace(/<\/body>/i, () => `${errBridge}\n${okPing}\n</body>`);
     }
-    return `<!DOCTYPE html><html><head><meta charset="utf-8" /></head><body>${raw}${errBridge}</body></html>`;
+    return `<!DOCTYPE html><html><head><meta charset="utf-8" /></head><body>${raw}${errBridge}${okPing}</body></html>`;
   }
 
   if (language === "react") {
@@ -77,36 +90,59 @@ ${errBridge}
     if (!window.React || !window.ReactDOM || !window.Babel) {
       throw new Error('Preview runtime CDN failed to load. Check your network connection.');
     }
-    // Strip standard React imports and capture default export cleanly.
+    // Strip React/CSS/side-effect imports and normalize exports cleanly so Babel never emits CommonJS require().
+    var badPkg = raw.match(/^\\s*import\\s+[\\s\\S]*?from\\s+['"](?!react(?:\\/jsx-runtime)?['"])([^'"]+)['"]/m);
+    if (badPkg) {
+      throw new Error('External import "' + badPkg[1] + '" is not available in the browser sandbox. Use only React hooks and inline SVG/styles.');
+    }
     var transformed = raw
-      .replace(/^\\s*import\\s+[\\s\\S]*?from\\s+['"]react['"];?\\s*$/gm, '')
+      .replace(/^\\s*import\\s+[\\s\\S]*?from\\s+['"]react(?:\\/jsx-runtime)?['"];?\\s*$/gm, '')
+      .replace(/^\\s*import\\s+['"][^'"]+\\.css['"];?\\s*$/gm, '')
       .replace(/^\\s*export\\s+default\\s+function\\s+([A-Za-z0-9_]+)/m, 'function $1')
       .replace(/^\\s*export\\s+default\\s+function\\s*\\(/m, 'function __SynapDefault(')
       .replace(/^\\s*export\\s+default\\s+class\\s+([A-Za-z0-9_]+)/m, 'class $1')
-      .replace(/^\\s*export\\s+default\\s+/gm, 'const __SynapDefault = ');
+      .replace(/^\\s*export\\s+default\\s+/gm, 'const __SynapDefault = ')
+      .replace(/^\\s*export\\s+(?=(?:const|let|var|function|class|async\\s+function)\\b)/gm, '');
 
     var matchFn = raw.match(/export\\s+default\\s+(?:function|class)\\s+([A-Za-z0-9_]+)/);
-    var componentExpr = matchFn ? matchFn[1] : '(typeof __SynapDefault !== "undefined" ? __SynapDefault : (typeof App !== "undefined" ? App : null))';
+    var componentExpr = matchFn
+      ? matchFn[1]
+      : '(typeof __SynapDefault !== "undefined" ? __SynapDefault : (typeof App !== "undefined" ? App : null))';
 
     var prelude = 'const { useState, useEffect, useMemo, useCallback, useRef, useReducer, useContext, createContext, Fragment } = React;\\n';
     var compiled = window.Babel.transform(
       prelude + transformed + '\\nwindow.__SYNAP_ROOT_COMP = ' + componentExpr + ';',
-      { presets: ['react', 'env'] }
+      { filename: 'App.jsx', presets: ['react', ['env', { modules: false }]] }
     ).code;
 
     (new Function('React', 'ReactDOM', compiled))(window.React, window.ReactDOM);
     var Comp = window.__SYNAP_ROOT_COMP;
     if (!Comp) throw new Error('No default React component found. Export default function App() { ... }');
-    var root = window.ReactDOM.createRoot(document.getElementById('root'));
-    root.render(window.React.createElement(Comp));
-  } catch (err) {
-    var box = document.createElement('pre');
-    box.style.cssText = 'margin:16px;padding:12px 14px;border-radius:10px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;';
-    box.textContent = String(err && err.message ? err.message : err);
-    document.body.appendChild(box);
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ source: 'synap-sandbox', type: 'RUNTIME_ERROR', message: String(err && err.message ? err.message : err).slice(0, 300) }, '*');
+
+    class __SynapErrorBoundary extends window.React.Component {
+      constructor(props) { super(props); this.state = { error: null }; }
+      static getDerivedStateFromError(error) { return { error: error }; }
+      componentDidCatch(error) {
+        if (window.__synapSendErr) window.__synapSendErr(error && error.message ? error.message : String(error), 0);
+      }
+      render() {
+        if (this.state.error) {
+          return window.React.createElement(
+            'pre',
+            { style: { margin: 16, padding: 12, borderRadius: 10, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', font: '12px/1.5 ui-monospace, monospace', whiteSpace: 'pre-wrap' } },
+            String(this.state.error && this.state.error.message ? this.state.error.message : this.state.error)
+          );
+        }
+        return this.props.children;
+      }
     }
+
+    var root = window.ReactDOM.createRoot(document.getElementById('root'));
+    root.render(window.React.createElement(__SynapErrorBoundary, null, window.React.createElement(Comp)));
+    if (window.__synapMarkOk) window.__synapMarkOk();
+  } catch (err) {
+    var msg = String(err && err.message ? err.message : err);
+    if (window.__synapSendErr) window.__synapSendErr(msg, 0);
   }
 })();
 </script>
@@ -119,6 +155,10 @@ ${errBridge}
 <html>
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html, body { margin: 0; padding: 0; min-height: 100%; font-family: system-ui, -apple-system, sans-serif; background: #fff; color: #0f172a; }
+</style>
 <script src="https://unpkg.com/vue@3.5.13/dist/vue.global.prod.js" crossorigin="anonymous"></script>
 </head>
 <body>
@@ -127,14 +167,66 @@ ${errBridge}
 <script>
 (function(){
   var raw = ${safeCodeJson};
-  var tplMatch = raw.match(/<template>([\\s\\S]*?)<\\/template>/i);
-  var styleMatch = raw.match(/<style[^>]*>([\\s\\S]*?)<\\/style>/i);
-  if (styleMatch) {
-    var st = document.createElement('style');
-    st.textContent = styleMatch[1];
-    document.head.appendChild(st);
+  try {
+    if (!window.Vue) throw new Error('Vue 3 CDN failed to load. Check your network connection.');
+    var tplMatch = raw.match(/<template>([\\s\\S]*?)<\\/template>/i);
+    var styleMatch = raw.match(/<style[^>]*>([\\s\\S]*?)<\\/style>/i);
+    var scriptSetupMatch = raw.match(/<script\\s+setup[^>]*>([\\s\\S]*?)<\\/script>/i);
+    var scriptMatch = !scriptSetupMatch ? raw.match(/<script[^>]*>([\\s\\S]*?)<\\/script>/i) : null;
+
+    if (styleMatch) {
+      var st = document.createElement('style');
+      st.textContent = styleMatch[1];
+      document.head.appendChild(st);
+    }
+
+    var template = tplMatch ? tplMatch[1] : '<pre style="padding:16px;font-family:monospace">Vue SFC preview needs a &lt;template&gt; block.</pre>';
+
+    var app;
+    if (scriptSetupMatch) {
+      var body = scriptSetupMatch[1]
+        .replace(/^\\s*import\\s+[\\s\\S]*?from\\s+['"]vue['"];?\\s*$/gm, '');
+      var names = [];
+      var seen = {};
+      var addName = function(n) {
+        if (n && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !seen[n]) {
+          seen[n] = true;
+          names.push(n);
+        }
+      };
+      var reDecl = /^(?:const|let|var|function|async\\s+function)\\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+      var m;
+      while ((m = reDecl.exec(body)) !== null) addName(m[1]);
+      var reDestruct = /^(?:const|let|var)\\s+\\{([^}]+)\\}/gm;
+      while ((m = reDestruct.exec(body)) !== null) {
+        m[1].split(',').forEach(function(part) {
+          var rhs = part.split(':').pop() || '';
+          addName(rhs.split('=')[0].trim());
+        });
+      }
+      var vueKeys = 'const { ref, reactive, computed, watch, watchEffect, onMounted, onUnmounted, nextTick, toRefs } = Vue;\\n';
+      var returnObj = 'return { ' + names.join(', ') + ' };';
+      var setupFn = new Function('Vue', vueKeys + body + '\\n' + returnObj);
+      app = window.Vue.createApp({ template: template, setup: function() { return setupFn(window.Vue); } });
+    } else if (scriptMatch) {
+      var optsCode = scriptMatch[1]
+        .replace(/^\\s*import\\s+[\\s\\S]*?from\\s+['"]vue['"];?\\s*$/gm, '')
+        .replace(/export\\s+default\\s+/, 'return ');
+      var opts = (new Function('Vue', optsCode))(window.Vue) || {};
+      opts.template = template;
+      app = window.Vue.createApp(opts);
+    } else {
+      app = window.Vue.createApp({ template: template });
+    }
+    app.config.errorHandler = function(err) {
+      if (window.__synapSendErr) window.__synapSendErr(err && err.message ? err.message : String(err), 0);
+    };
+    app.mount('#app');
+    if (window.__synapMarkOk) window.__synapMarkOk();
+  } catch (err) {
+    var msg = String(err && err.message ? err.message : err);
+    if (window.__synapSendErr) window.__synapSendErr(msg, 0);
   }
-  document.getElementById('app').innerHTML = tplMatch ? tplMatch[1] : '<pre style="padding:16px;font-family:monospace">Vue SFC preview needs a &lt;template&gt; block.</pre>';
 })();
 </script>
 </body>
@@ -169,16 +261,13 @@ ${errBridge}
   };
   var src = ${safeCodeJson};
   try {
-    var executable = ${isTs ? "window.Babel.transform(src, { filename: 'index.ts', presets: ['typescript', 'env'] }).code" : "src"};
+    var cleaned = src.replace(/^\\s*export\\s+(?:default\\s+)?(?=(?:const|let|var|function|class|async\\s+function)\\b)/gm, '');
+    var executable = ${isTs ? "window.Babel.transform(cleaned, { filename: 'index.ts', presets: ['typescript', ['env', { modules: false }]] }).code" : "cleaned"};
     (new Function(executable))();
+    if (window.__synapMarkOk) window.__synapMarkOk();
   } catch (err) {
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ source: 'synap-sandbox', type: 'RUNTIME_ERROR', message: String(err && err.message ? err.message : err).slice(0, 300) }, '*');
-    }
-    var box = document.createElement('pre');
-    box.style.cssText = 'padding:12px;border-radius:10px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;';
-    box.textContent = String(err && err.message ? err.message : err);
-    document.body.appendChild(box);
+    var msg = String(err && err.message ? err.message : err);
+    if (window.__synapSendErr) window.__synapSendErr(msg, 0);
   }
 })();
 </script>
@@ -204,6 +293,8 @@ export default function CodeSandbox({
   onRetry,
   onCodeChange,
   onRuntimeError,
+  onPreviewOk,
+  onFixWithAi,
 }: {
   initialCode?: string;
   language?: string;
@@ -214,9 +305,12 @@ export default function CodeSandbox({
   onRetry?: () => void;
   onCodeChange?: (newCode: string, prevCode: string) => void;
   onRuntimeError?: (message: string) => void;
+  onPreviewOk?: () => void;
+  onFixWithAi?: (runtimeError: string) => void;
 }) {
   const [code, setCode] = useState(initialCode || "");
   const [committedCode, setCommittedCode] = useState(initialCode || "");
+  const [runtimeErr, setRuntimeErr] = useState<string | null>(null);
   const [runNonce, setRunNonce] = useState(0);
   const [copied, setCopied] = useState(false);
   const [splitPct, setSplitPct] = useState(50);
@@ -225,11 +319,13 @@ export default function CodeSandbox({
   const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const highlightLayerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const lastVersionRef = useRef(version);
   const lastNotifiedRef = useRef(initialCode || "");
   const onCodeChangeRef = useRef(onCodeChange);
   const onRuntimeErrorRef = useRef(onRuntimeError);
+  const onPreviewOkRef = useRef(onPreviewOk);
   const draggingRef = useRef(false);
 
   useEffect(() => {
@@ -240,6 +336,10 @@ export default function CodeSandbox({
     onRuntimeErrorRef.current = onRuntimeError;
   }, [onRuntimeError]);
 
+  useEffect(() => {
+    onPreviewOkRef.current = onPreviewOk;
+  }, [onPreviewOk]);
+
   // Apply AI updates when version increments without fighting user edits.
   useEffect(() => {
     if (version === lastVersionRef.current) return;
@@ -248,6 +348,7 @@ export default function CodeSandbox({
     const raf = requestAnimationFrame(() => {
       setCode(next);
       setCommittedCode(next);
+      setRuntimeErr(null);
       lastNotifiedRef.current = next;
     });
     return () => cancelAnimationFrame(raf);
@@ -260,21 +361,28 @@ export default function CodeSandbox({
       if (onCodeChangeRef.current && code !== lastNotifiedRef.current) {
         const prev = lastNotifiedRef.current;
         lastNotifiedRef.current = code;
+        setRuntimeErr(null);
         onCodeChangeRef.current(code, prev);
       }
     }, 550);
     return () => clearTimeout(t);
   }, [code]);
 
-  // Listen for runtime errors from the sandboxed preview iframe.
+  // Listen for runtime errors and clean-mount confirmations from the sandboxed preview iframe.
   useEffect(() => {
     const handleMsg = (evt: MessageEvent) => {
-      if (!onRuntimeErrorRef.current) return;
       if (iframeRef.current && evt.source !== iframeRef.current.contentWindow) return;
       const d = evt.data as { source?: unknown; type?: unknown; message?: unknown } | null;
-      if (!d || d.source !== "synap-sandbox" || d.type !== "RUNTIME_ERROR") return;
-      if (typeof d.message === "string" && d.message.trim()) {
-        onRuntimeErrorRef.current(d.message.trim().slice(0, 300));
+      if (!d || d.source !== "synap-sandbox") return;
+      if (d.type === "PREVIEW_OK") {
+        setRuntimeErr(null);
+        onPreviewOkRef.current?.();
+        return;
+      }
+      if (d.type === "RUNTIME_ERROR" && typeof d.message === "string" && d.message.trim()) {
+        const clean = d.message.trim().slice(0, 320);
+        setRuntimeErr(clean);
+        onRuntimeErrorRef.current?.(clean);
       }
     };
     window.addEventListener("message", handleMsg);
@@ -288,10 +396,23 @@ export default function CodeSandbox({
   );
 
   const handleScrollSync = useCallback(() => {
-    if (textareaRef.current && gutterRef.current) {
-      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
-    }
+    const el = textareaRef.current;
+    if (!el) return;
+    if (gutterRef.current) gutterRef.current.scrollTop = el.scrollTop;
+    if (highlightLayerRef.current) highlightLayerRef.current.scrollTop = el.scrollTop;
   }, []);
+
+  // Auto-scroll editor directly to the highlighted line when AI points to code.
+  useEffect(() => {
+    if (!highlightLine || highlightLine <= 0 || !textareaRef.current) return;
+    const lineHeightPx = 12.5 * 1.6; // matches text-[12.5px] leading-[1.6]
+    const targetTop = Math.max(0, (highlightLine - 4) * lineHeightPx);
+    textareaRef.current.scrollTo({ top: targetTop, behavior: "smooth" });
+    if (gutterRef.current) gutterRef.current.scrollTo({ top: targetTop, behavior: "smooth" });
+    if (highlightLayerRef.current) {
+      highlightLayerRef.current.scrollTo({ top: targetTop, behavior: "smooth" });
+    }
+  }, [highlightLine]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Tab") {
@@ -449,18 +570,32 @@ export default function CodeSandbox({
         </div>
       </div>
 
-      {error && (
+      {(error || runtimeErr) && (
         <div className="px-3 py-1.5 bg-rose-950/90 border-b border-rose-500/30 text-rose-200 text-[11px] flex items-center justify-between gap-2 shrink-0">
-          <span className="truncate">{error}</span>
-          {onRetry && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="px-2 py-0.5 rounded bg-rose-500 text-white font-semibold cursor-pointer shrink-0"
-            >
-              Retry
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span className="truncate">{error || runtimeErr}</span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {runtimeErr && onFixWithAi && !loading && (
+              <button
+                type="button"
+                onClick={() => onFixWithAi(runtimeErr)}
+                className="px-2 py-0.5 rounded bg-indigo-500 hover:bg-indigo-400 text-white font-semibold cursor-pointer"
+              >
+                Fix with AI
+              </button>
+            )}
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="px-2 py-0.5 rounded bg-rose-500 hover:bg-rose-400 text-white font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -495,21 +630,45 @@ export default function CodeSandbox({
               })}
             </div>
 
-            {/* Real native scrollable, clickable, editable textarea */}
-            <textarea
-              ref={textareaRef}
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              onScroll={handleScrollSync}
-              onKeyDown={handleKeyDown}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              aria-label={`Code editor for ${filename}`}
-              placeholder={`// Write or ask the tutor to generate ${language} code…`}
-              className="flex-1 min-h-0 min-w-0 w-full h-full resize-none border-0 outline-none p-4 font-mono text-[12.5px] leading-[1.6] text-slate-100 bg-[#0b1120] placeholder:text-slate-600 overflow-auto whitespace-pre"
-              style={{ colorScheme: "dark", tabSize: 2 }}
-            />
+            {/* Real native scrollable, clickable, editable textarea with synced line highlight band */}
+            <div className="relative flex-1 min-h-0 min-w-0 bg-[#0b1120] overflow-hidden">
+              <div
+                ref={highlightLayerRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 py-4 overflow-hidden font-mono text-[12.5px] leading-[1.6]"
+              >
+                {Array.from({ length: lineCount }, (_, idx) => {
+                  const ln = idx + 1;
+                  const active = highlightLine === ln;
+                  return (
+                    <div
+                      key={ln}
+                      data-code-line={ln}
+                      style={{ height: "20px" }}
+                      className={
+                        active
+                          ? "w-full bg-amber-400/18 border-l-2 border-amber-400"
+                          : "w-full"
+                      }
+                    />
+                  );
+                })}
+              </div>
+              <textarea
+                ref={textareaRef}
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                onScroll={handleScrollSync}
+                onKeyDown={handleKeyDown}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                aria-label={`Code editor for ${filename}`}
+                placeholder={`// Write or ask the tutor to generate ${language} code…`}
+                className="relative z-10 flex-1 min-h-0 min-w-0 w-full h-full resize-none border-0 outline-none p-4 font-mono text-[12.5px] leading-[1.6] text-slate-100 bg-transparent placeholder:text-slate-600 overflow-auto whitespace-pre"
+                style={{ colorScheme: "dark", tabSize: 2 }}
+              />
+            </div>
           </div>
         )}
 

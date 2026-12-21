@@ -29,9 +29,11 @@ export async function GET(req: NextRequest) {
           view_mode: string;
           used_modes: string[] | null;
           message_count: number;
+          thumbnail: string | null;
+          share_token: string | null;
           updated_at: Date;
         }>(
-          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, updated_at
+          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
            FROM sessions
            WHERE owner_id = $1 AND updated_at < $2
            ORDER BY updated_at DESC
@@ -45,9 +47,11 @@ export async function GET(req: NextRequest) {
           view_mode: string;
           used_modes: string[] | null;
           message_count: number;
+          thumbnail: string | null;
+          share_token: string | null;
           updated_at: Date;
         }>(
-          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, updated_at
+          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
            FROM sessions
            WHERE owner_id = $1
            ORDER BY updated_at DESC
@@ -70,6 +74,8 @@ export async function GET(req: NextRequest) {
       updatedAt: s.updated_at,
       viewMode: s.view_mode || "mermaid",
       usedModes: Array.isArray(s.used_modes) ? s.used_modes : undefined,
+      thumbnail: s.thumbnail ?? null,
+      shareToken: s.share_token ?? null,
     }));
 
     return NextResponse.json({ sessions, nextCursor, limit });

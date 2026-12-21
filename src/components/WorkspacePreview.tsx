@@ -8,6 +8,7 @@ import {
   Download,
   FileText,
   Gauge,
+  Image as ImageIcon,
   Lock,
   Maximize2,
   MessageSquare,
@@ -17,15 +18,18 @@ import {
   PhoneOff,
   Play,
   Send,
+  Share2,
   Upload,
-  VideoOff,
+  Video,
 } from "lucide-react";
+import Logo from "@/components/Logo";
 
-type DemoMode = "code" | "diagram" | "graph" | "notes";
+type DemoMode = "board" | "code" | "diagram" | "graph" | "notes";
 type DemoSidebarTab = "chat" | "notes" | "summary" | "files";
 type PlanetId = "earth" | "mars" | "jupiter";
 
 const DEMO_MODES: Array<{ id: DemoMode; label: string }> = [
+  { id: "board", label: "Board" },
   { id: "code", label: "Code" },
   { id: "diagram", label: "Diagram" },
   { id: "graph", label: "Graph" },
@@ -162,13 +166,15 @@ export default function WorkspacePreview() {
   }, [ballProgress, traj.pts]);
 
   const modeLabel =
-    mode === "code"
-      ? "CODE MODE"
-      : mode === "diagram"
-        ? "MERMAID MODE"
-        : mode === "graph"
-          ? "DESMOS MODE"
-          : "NOTES MODE";
+    mode === "board"
+      ? "BOARD MODE"
+      : mode === "code"
+        ? "CODE MODE"
+        : mode === "diagram"
+          ? "MERMAID MODE"
+          : mode === "graph"
+            ? "DESMOS MODE"
+            : "NOTES MODE";
 
   return (
     <div className="relative mx-auto w-full text-left">
@@ -229,9 +235,7 @@ export default function WorkspacePreview() {
                   </div>
                   <span className="hidden md:block h-4 w-px bg-slate-200/90" />
                   <div className="hidden md:flex items-center gap-1.5 min-w-0">
-                    <span className="w-[18px] h-[18px] rounded-[5px] bg-slate-950 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
-                      S
-                    </span>
+                    <Logo size="sm" iconOnly />
                     <span className="text-[11.5px] font-semibold text-slate-800 truncate">
                       Synap Session
                     </span>
@@ -260,7 +264,8 @@ export default function WorkspacePreview() {
                     <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />
                     Synced
                   </span>
-                  <span className="hidden xl:inline-block px-2.5 py-0.5 rounded-full border border-slate-200/80 bg-slate-50 text-[10.5px] font-medium text-slate-700">
+                  <span className="hidden xl:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-slate-200/80 bg-slate-50 text-[10.5px] font-medium text-slate-700">
+                    <Share2 className="w-2.5 h-2.5 text-slate-400" />
                     Kinematics Lab
                   </span>
                 </div>
@@ -312,6 +317,90 @@ export default function WorkspacePreview() {
                   {/* Canvas area */}
                   <div className="flex-1 p-3 sm:p-3.5 bg-slate-50/70 flex flex-col">
                     <div className="flex-1 rounded-[14px] border border-slate-200/90 bg-white overflow-hidden flex flex-col min-h-[340px]">
+                      {mode === "board" && (
+                        <div className="relative flex-1 bg-white p-5 flex flex-col justify-between min-h-[340px] bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:18px_18px]">
+                          <div className="space-y-4">
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-[17px] font-hand font-bold text-slate-900 tracking-tight border-b-2 border-indigo-400/50 pb-0.5 inline-block">
+                                  Projectile Range Formula
+                                </div>
+                              </div>
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200/80 text-[9.5px] font-bold text-indigo-700">
+                                Topics (2)
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-4">
+                              <div className="rounded-xl border-2 border-indigo-500/40 bg-indigo-50/60 px-4 py-2.5 text-[14px] font-serif text-slate-900">
+                                R = (v₀² · sin 2θ) / g
+                              </div>
+                              <div className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-[11px] font-hand text-slate-700">
+                                Max range at <strong className="text-indigo-700">θ = 45°</strong>
+                              </div>
+                            </div>
+
+                            <svg
+                              viewBox="0 0 460 132"
+                              className="w-full max-w-[460px] h-auto"
+                              aria-label="Hand-drawn projectile diagram preview"
+                            >
+                              <line x1="22" y1="108" x2="430" y2="108" stroke="#334155" strokeWidth="2" strokeLinecap="round" />
+                              <path
+                                d="M 38 106 Q 190 6 356 106"
+                                fill="none"
+                                stroke="#4f46e5"
+                                strokeWidth="2.4"
+                                strokeLinecap="round"
+                                strokeDasharray="6 4"
+                              />
+                              <circle cx="195" cy="56" r="5" fill="#fff" stroke="#4f46e5" strokeWidth="2.2" />
+                              <text x="195" y="42" textAnchor="middle" fontSize="11" fontWeight="700" fill="#312e81">
+                                Peak height
+                              </text>
+                              <line x1="38" y1="106" x2="96" y2="70" stroke="#0f172a" strokeWidth="2.2" strokeLinecap="round" />
+                              <text x="86" y="100" fontSize="11" fontWeight="600" fill="#0f172a">
+                                θ = 45°
+                              </text>
+                              <line x1="38" y1="120" x2="356" y2="120" stroke="#64748b" strokeWidth="1.5" />
+                              <text x="197" y="130" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="#475569">
+                                Range R = {traj.range.toFixed(1)} m ({PLANETS[planet].label})
+                              </text>
+                            </svg>
+                          </div>
+
+                          {/* Subtle live macOS-style AI cursor */}
+                          <motion.div
+                            aria-hidden="true"
+                            animate={
+                              prefersReducedMotion
+                                ? undefined
+                                : { x: [0, 74, 18, 0], y: [0, -14, 12, 0] }
+                            }
+                            transition={{ duration: 6.5, repeat: Infinity, ease: "easeInOut" }}
+                            className="pointer-events-none absolute right-[28%] top-[44%] flex items-center gap-1.5"
+                          >
+                            <svg width="16" height="20" viewBox="0 0 18 22" className="drop-shadow-sm">
+                              <path
+                                d="M1.5 1.5L1.5 17.5L5.8 13.6L8.9 20.2L11.4 19L8.3 12.6L14.2 12.6L1.5 1.5Z"
+                                fill="#0f172a"
+                                stroke="#ffffff"
+                                strokeWidth="1.4"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white text-[9.5px] font-semibold shadow-sm whitespace-nowrap">
+                              Writing formula
+                            </span>
+                          </motion.div>
+
+                          <div className="pt-2.5 border-t border-slate-200/70 flex items-center justify-between text-[10.5px] text-slate-500">
+                            <span>Page 1 / 1 · Interactive draw, edit &amp; rewind</span>
+                            <span className="font-semibold text-slate-800">Follow AI · ON</span>
+                          </div>
+                        </div>
+                      )}
+
                       {mode === "code" && (
                         <div className="flex-1 grid grid-cols-1 lg:grid-cols-[238px_1fr] min-h-[340px]">
                           {/* Live synced kinematics code pane */}
@@ -732,29 +821,30 @@ export default function WorkspacePreview() {
                             <span>Synced to Neon Postgres</span>
                             <span className="inline-flex items-center gap-1 font-medium text-slate-900">
                               <Download className="w-3 h-3" />
-                              Export .md / PDF
+                              Card PNG / .md / PDF
                             </span>
                           </div>
                         </div>
                       )}
                     </div>
 
-                    {/* Camera off pill + centered bottom control dock */}
-                    <div className="mt-3 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2">
-                      <div className="hidden sm:flex justify-start">
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-slate-900 text-slate-300 text-[9.5px] font-bold uppercase tracking-wider">
-                          <VideoOff className="w-3 h-3" />
-                          Camera off
+                    {/* Cohesive rounded-full bottom control dock matching /session */}
+                    <div className="mt-3 flex justify-center">
+                      <div className="inline-flex items-center gap-1.5 p-1.5 rounded-full bg-white border border-slate-200/90 shadow-sm">
+                        <div className="inline-flex items-center gap-1 bg-slate-900/[0.045] rounded-full p-0.5">
+                          <span className="w-7 h-7 rounded-full bg-white text-slate-700 shadow-xs flex items-center justify-center">
+                            <Mic className="w-3.5 h-3.5" />
+                          </span>
+                          <span className="hidden sm:inline-flex items-center gap-1 h-7 px-2.5 rounded-full text-[9.5px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200/80">
+                            PTT
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 text-[9.5px] font-bold uppercase tracking-wider text-slate-600">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                            Listening
+                          </span>
                         </div>
-                      </div>
-
-                      <div className="mx-auto inline-flex items-center gap-1.5 px-2 py-1.5 rounded-full bg-white border border-slate-200/90 shadow-sm">
-                        <span className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center text-slate-700">
-                          <Mic className="w-3.5 h-3.5" />
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 px-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-600">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                          Listening
+                        <span className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+                          <Video className="w-3.5 h-3.5" />
                         </span>
                         <span className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
                           <Monitor className="w-3.5 h-3.5" />
@@ -763,8 +853,6 @@ export default function WorkspacePreview() {
                           <PhoneOff className="w-3.5 h-3.5" />
                         </span>
                       </div>
-
-                      <div className="hidden sm:block" aria-hidden="true" />
                     </div>
                   </div>
                 </div>
@@ -776,7 +864,7 @@ export default function WorkspacePreview() {
                       [
                         { id: "chat", icon: MessageSquare, label: "Chat" },
                         { id: "notes", icon: FileText, label: "Notes" },
-                        { id: "summary", icon: BookOpen, label: "Recap" },
+                        { id: "summary", icon: BookOpen, label: "Summary" },
                         { id: "files", icon: Upload, label: "Files" },
                       ] as const
                     ).map((t) => (
@@ -812,30 +900,42 @@ export default function WorkspacePreview() {
                           <div className="rounded-2xl rounded-tr-sm bg-slate-950 text-white px-3.5 py-2.5 text-[11.5px] leading-relaxed ml-6">
                             Why does 45° maximize horizontal range?
                           </div>
-                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 text-white text-[10px] font-medium">
-                            <Gauge className="w-3 h-3 text-emerald-300" />
-                            {PLANETS[planet].label} · g = {g.toFixed(2)} m/s²
+                          <div className="rounded-2xl rounded-tl-sm bg-white border border-slate-200/80 text-slate-700 px-3.5 py-2.5 text-[11.5px] leading-relaxed mr-3">
+                            Range scales with <strong className="text-slate-950">sin(2θ)</strong>,
+                            which peaks at <strong className="text-slate-950">1</strong> when θ = 45°.
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 pt-2 border-t border-slate-200/70">
-                          <div className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white text-[11px] text-slate-400">
-                            Ask the tutor…
+                        <div className="space-y-2 pt-2 border-t border-slate-200/70">
+                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200/80 text-slate-600 text-[10px] font-medium">
+                            <Gauge className="w-3 h-3 text-indigo-500" />
+                            {PLANETS[planet].label} · g = {g.toFixed(2)} m/s²
                           </div>
-                          <span className="w-8 h-8 rounded-xl bg-slate-950 text-white flex items-center justify-center shrink-0">
-                            <Send className="w-3.5 h-3.5" />
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white text-[11px] text-slate-400">
+                              Ask the tutor…
+                            </div>
+                            <span className="w-8 h-8 rounded-xl bg-slate-950 text-white flex items-center justify-center shrink-0">
+                              <Send className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
                         </div>
                       </>
                     )}
 
                     {sideTab === "notes" && (
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-1.5">
                           <span className="text-[11px] font-bold text-slate-900">Session Notes</span>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-white text-slate-600 text-[10px] font-medium">
-                            <Download className="w-3 h-3" />
-                            Export .md
-                          </span>
+                          <div className="flex items-center gap-1">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-700 text-[9.5px] font-semibold">
+                              <ImageIcon className="w-2.5 h-2.5" />
+                              Card
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-200 bg-white text-slate-600 text-[9.5px] font-medium">
+                              <Download className="w-2.5 h-2.5" />
+                              PDF
+                            </span>
+                          </div>
                         </div>
                         <div className="rounded-xl bg-white border border-slate-200/80 p-3.5 space-y-2 text-[11.5px] text-slate-600">
                           <p className="font-semibold text-slate-950">Projectile kinematics</p>
@@ -854,7 +954,7 @@ export default function WorkspacePreview() {
                     {sideTab === "summary" && (
                       <div className="space-y-3">
                         <span className="text-[11px] font-bold text-slate-900 block">
-                          Session Recap
+                          Session Summary
                         </span>
                         <div className="rounded-xl bg-white border border-slate-200/80 p-3.5 text-[11.5px] leading-relaxed text-slate-600 space-y-2.5">
                           <p>
@@ -864,7 +964,7 @@ export default function WorkspacePreview() {
                           </p>
                           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[10.5px]">
                             <span className="text-slate-400">Saved to Neon Postgres</span>
-                            <span className="font-semibold text-slate-900">Export .md / PDF</span>
+                            <span className="font-semibold text-slate-900">Card PNG / PDF</span>
                           </div>
                         </div>
                       </div>
