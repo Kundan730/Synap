@@ -581,7 +581,7 @@ function SessionPageInner() {
       serverUrl={livekitUrl}
       options={LIVEKIT_ROOM_OPTIONS}
       data-lk-theme="default"
-      style={{ height: "100vh", display: "flex", flexDirection: "column" }}
+      style={{ height: "100dvh", display: "flex", flexDirection: "column" }}
       onError={(err) => {
         if (/cannot negotiate on closed engine/i.test(err?.message || "")) return;
         console.error("LiveKit room error:", err);
@@ -602,6 +602,7 @@ function ActiveSessionUI({
 }) {
   const [sideOpen, setSideOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("chat");
+  const [mobileWorkspace, setMobileWorkspace] = useState<"board" | "chat">("board");
   const [chatInput, setChatInput] = useState("");
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [isSending, setIsSending] = useState(false);
@@ -2897,7 +2898,7 @@ function ActiveSessionUI({
 
   return (
     <div
-      className="flex-1 flex flex-col bg-[#f8fafc] h-screen overflow-hidden relative text-slate-900"
+      className="flex-1 flex flex-col bg-[#f8fafc] h-dvh overflow-hidden relative text-slate-900"
       style={{ color: "#0f172a", colorScheme: "light" }}
     >
       <header className="flex items-center justify-between px-6 h-20 shrink-0 bg-transparent z-10">
@@ -2954,7 +2955,7 @@ function ActiveSessionUI({
             )}
           </button>
           <button
-            className="w-11 h-11 flex items-center justify-center rounded-full bg-white border border-slate-200/80 shadow-sm hover:bg-slate-50 transition-colors text-slate-600 cursor-pointer"
+            className="hidden lg:flex w-11 h-11 items-center justify-center rounded-full bg-white border border-slate-200/80 shadow-sm hover:bg-slate-50 transition-colors text-slate-600 cursor-pointer"
             onClick={() => setSideOpen((v) => !v)}
             aria-label="Toggle sidebar"
           >
@@ -2963,14 +2964,48 @@ function ActiveSessionUI({
         </div>
       </header>
 
-      <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative px-6 pb-24 gap-6">
+      <div className="relative flex-1 flex flex-col overflow-hidden px-3 pb-24 sm:px-6 lg:gap-6">
+        <div className="grid grid-cols-2 gap-1 rounded-2xl border border-slate-200/80 bg-white p-1 shadow-sm lg:hidden">
+          <button
+            type="button"
+            aria-pressed={mobileWorkspace === "board"}
+            onClick={() => setMobileWorkspace("board")}
+            className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-xl text-xs font-semibold transition-colors ${
+              mobileWorkspace === "board"
+                ? "bg-slate-950 text-white shadow-sm"
+                : "text-slate-500 hover:bg-slate-50 hover:text-slate-900"
+            }`}
+          >
+            <PenTool className="h-4 w-4" />
+            Board
+          </button>
+          <button
+            type="button"
+            aria-pressed={mobileWorkspace === "chat"}
+            onClick={() => {
+              setActiveTab("chat");
+              setSideOpen(true);
+              setMobileWorkspace("chat");
+            }}
+            className={`inline-flex min-h-10 items-center justify-center gap-2 rounded-xl text-xs font-semibold transition-colors ${
+              mobileWorkspace === "chat"
+                ? "bg-slate-950 text-white shadow-sm"
+                : "text-slate-500 hover:bg-slate-50 hover:text-slate-900"
+            }`}
+          >
+            <MessageSquare className="h-4 w-4" />
+            Chat
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden pt-3 lg:flex-row lg:gap-6 lg:pt-0">
         {/* Center — Live AI Whiteboard */}
         <div
-          className={`flex-1 flex flex-col min-h-0 overflow-hidden bg-white shadow-[0_8px_40px_rgb(0,0,0,0.04)] rounded-[32px] border border-slate-200/60 relative isolate ${
+          className={`${mobileWorkspace === "board" || fullscreen ? "flex" : "hidden"} lg:flex flex-1 flex-col min-h-0 overflow-hidden bg-white shadow-[0_8px_40px_rgb(0,0,0,0.04)] rounded-[24px] sm:rounded-[32px] border border-slate-200/60 relative isolate ${
             fullscreen ? "fixed inset-4 z-50" : ""
           }`}
         >
-          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-slate-100 bg-white/90 backdrop-blur-md z-20 absolute top-0 inset-x-0">
+          <div className="flex items-center justify-between gap-2 px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3 border-b border-slate-100 bg-white/90 backdrop-blur-md z-20 absolute top-0 inset-x-0">
             <div className="flex items-center gap-3 shrink-0">
               <div className="w-10 h-10 rounded-xl bg-slate-50 flex items-center justify-center border border-slate-200/60">
                 <PenTool className="w-4 h-4 text-slate-900" />
@@ -3034,7 +3069,7 @@ function ActiveSessionUI({
             </div>
 
             {/* Manual mode switcher pill bar */}
-            <div className="flex-1 min-w-0 flex justify-center">
+            <div className="flex-1 min-w-0 flex justify-start sm:justify-center">
               <div className="flex items-center gap-0.5 rounded-xl bg-slate-100/90 p-1 overflow-x-auto max-w-full border border-slate-200/60">
                 {MODE_TABS.map((m) => {
                   const active = viewMode === m.id;
@@ -3602,12 +3637,12 @@ function ActiveSessionUI({
             <motion.aside
               initial={{ width: 0, opacity: 0 }}
               animate={{
-                width: typeof window !== "undefined" && window.innerWidth < 768 ? "100%" : 400,
+                width: typeof window !== "undefined" && window.innerWidth < 1024 ? "100%" : 400,
                 opacity: 1,
               }}
               exit={{ width: 0, opacity: 0 }}
               transition={{ duration: 0.25, ease: "easeOut" }}
-              className="flex flex-col overflow-hidden shrink-0 bg-white rounded-[32px] border border-slate-200/60 shadow-[0_8px_40px_rgb(0,0,0,0.04)] h-full relative z-20"
+              className={`${mobileWorkspace === "chat" ? "flex" : "hidden"} lg:flex min-w-0 flex-col overflow-hidden shrink-0 bg-white rounded-[24px] sm:rounded-[32px] border border-slate-200/60 shadow-[0_8px_40px_rgb(0,0,0,0.04)] h-full relative z-20`}
             >
               <div className="flex border-b border-slate-100 shrink-0 bg-white p-2.5">
                 {tabs.map((t) => (
@@ -3980,11 +4015,12 @@ function ActiveSessionUI({
             </motion.aside>
           )}
         </AnimatePresence>
+        </div>
       </div>
 
       {/* Floating Bottom Dock */}
-      <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-2 p-2 bg-white/75 backdrop-blur-3xl border border-white/50 rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.1)] z-50 ring-1 ring-black/5">
-        <div className="flex items-center gap-1.5 bg-slate-900/[0.045] rounded-full p-1">
+      <div className="absolute bottom-3 sm:bottom-8 left-1/2 -translate-x-1/2 flex max-w-[calc(100%-1rem)] flex-wrap items-center justify-center gap-1 sm:flex-nowrap sm:gap-2 p-1.5 sm:p-2 bg-white/75 backdrop-blur-3xl border border-white/50 rounded-[26px] sm:rounded-full shadow-[0_20px_50px_rgba(0,0,0,0.1)] z-50 ring-1 ring-black/5">
+        <div className="flex items-center gap-1 sm:gap-1.5 bg-slate-900/[0.045] rounded-full p-1">
           <TrackToggle
             source={Track.Source.Microphone}
             className="w-11 h-11 !rounded-full border-0 flex items-center justify-center transition-all cursor-pointer bg-white text-slate-700 hover:bg-slate-50 data-[state=off]:bg-red-500 data-[state=off]:text-white shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 focus-visible:ring-offset-1"
@@ -4013,7 +4049,7 @@ function ActiveSessionUI({
             </span>
           </button>
 
-          <div className="h-11 min-w-[138px] px-4 rounded-full bg-white/60 flex items-center justify-center gap-2 transition-all">
+          <div className="h-11 w-11 sm:w-auto sm:min-w-[138px] px-2 sm:px-4 rounded-full bg-white/60 flex items-center justify-center gap-2 transition-all">
             <AgentStatusIndicator isMicMuted={isMicMuted} />
           </div>
 
@@ -4099,7 +4135,7 @@ function ActiveSessionUI({
           )}
         </button>
 
-        <div className="w-[1px] h-6 bg-black/10 mx-1" />
+        <div className="hidden sm:block w-[1px] h-6 bg-black/10 mx-1" />
 
         <DisconnectButton className="w-11 h-11 !rounded-full border-0 bg-red-50 text-red-600 flex items-center justify-center hover:bg-red-500 hover:text-white transition-all cursor-pointer shadow-sm group">
           <PhoneOff className="w-4 h-4 transition-transform group-hover:scale-110" />
@@ -4178,7 +4214,7 @@ function AgentStatusIndicator({ isMicMuted }: { isMicMuted: boolean }) {
           }`}
         />
       </div>
-      <span className="text-[10px] font-bold uppercase tracking-[0.15em] text-slate-500 whitespace-nowrap">
+      <span className="hidden sm:inline text-[10px] font-bold uppercase tracking-[0.15em] text-slate-500 whitespace-nowrap">
         {text}
       </span>
     </div>

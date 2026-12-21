@@ -100,6 +100,7 @@ export default function WorkspacePreview() {
   const [lidOpen, setLidOpen] = useState(false);
   const [mode, setMode] = useState<DemoMode>("code");
   const [sideTab, setSideTab] = useState<DemoSidebarTab>("chat");
+  const [mobilePanel, setMobilePanel] = useState<"board" | "chat">("board");
 
   // Projectile motion state
   const [angle, setAngle] = useState(45);
@@ -272,11 +273,41 @@ export default function WorkspacePreview() {
               </div>
 
               {/* Main split workspace with matching bottom curve */}
-              <div className="p-3 sm:p-4 rounded-b-[12.5px] sm:rounded-b-[16.5px] bg-[#f4f5f7] grid grid-cols-1 lg:grid-cols-[1fr_284px] gap-3 sm:gap-4 lg:min-h-[520px]">
+              <div className="p-3 sm:p-4 rounded-b-[12.5px] sm:rounded-b-[16.5px] bg-[#f4f5f7] lg:min-h-[520px]">
+                <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-white p-1 lg:hidden">
+                  <button
+                    type="button"
+                    aria-pressed={mobilePanel === "board"}
+                    onClick={() => setMobilePanel("board")}
+                    className={`inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition-colors ${
+                      mobilePanel === "board"
+                        ? "bg-slate-950 text-white shadow-sm"
+                        : "text-slate-500 hover:text-slate-900"
+                    }`}
+                  >
+                    <PenTool className="h-3.5 w-3.5" />
+                    Board
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={mobilePanel === "chat"}
+                    onClick={() => setMobilePanel("chat")}
+                    className={`inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition-colors ${
+                      mobilePanel === "chat"
+                        ? "bg-slate-950 text-white shadow-sm"
+                        : "text-slate-500 hover:text-slate-900"
+                    }`}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                    Chat
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 items-start gap-3 sm:gap-4 lg:grid-cols-[minmax(0,1fr)_284px]">
                 {/* Whiteboard card */}
-                <div className="relative rounded-[16px] border border-slate-200/80 bg-white flex flex-col overflow-hidden min-h-[420px]">
+                <div className={`${mobilePanel === "board" ? "flex" : "hidden"} lg:flex relative min-w-0 flex-col overflow-hidden rounded-[16px] border border-slate-200/80 bg-white min-h-[300px] sm:min-h-[360px] lg:min-h-[420px]`}>
                   {/* Whiteboard header */}
-                  <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-white">
+                  <div className="flex flex-col gap-2 border-b border-slate-100 bg-white px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-2 sm:px-4">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="w-8 h-8 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-center shrink-0">
                         <PenTool className="w-3.5 h-3.5 text-slate-900" />
@@ -291,22 +322,24 @@ export default function WorkspacePreview() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5">
-                        {DEMO_MODES.map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setMode(m.id)}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                              mode === m.id
-                                ? "bg-white text-slate-950 shadow-xs"
-                                : "text-slate-500 hover:text-slate-900"
-                            }`}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
+                    <div className="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:shrink-0">
+                      <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] sm:flex-none">
+                        <div className="inline-flex min-w-max items-center gap-0.5 rounded-lg bg-slate-100 p-0.5">
+                          {DEMO_MODES.map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setMode(m.id)}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                                mode === m.id
+                                  ? "bg-white text-slate-950 shadow-xs"
+                                  : "text-slate-500 hover:text-slate-900"
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                       <span className="hidden sm:flex w-7 h-7 rounded-lg border border-slate-200 items-center justify-center text-slate-400">
                         <Maximize2 className="w-3 h-3" />
@@ -316,9 +349,9 @@ export default function WorkspacePreview() {
 
                   {/* Canvas area */}
                   <div className="flex-1 p-3 sm:p-3.5 bg-slate-50/70 flex flex-col">
-                    <div className="flex-1 rounded-[14px] border border-slate-200/90 bg-white overflow-hidden flex flex-col min-h-[340px]">
+                    <div className="flex min-h-[250px] flex-1 flex-col overflow-hidden rounded-[14px] border border-slate-200/90 bg-white sm:min-h-[300px] lg:min-h-[340px]">
                       {mode === "board" && (
-                        <div className="relative flex-1 bg-white p-5 flex flex-col justify-between min-h-[340px] bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:18px_18px]">
+                        <div className="relative flex min-h-[250px] flex-1 flex-col justify-between bg-white p-4 sm:min-h-[300px] sm:p-5 lg:min-h-[340px] bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:18px_18px]">
                           <div className="space-y-4">
                             <div className="flex items-center justify-between gap-2">
                               <div>
@@ -402,7 +435,7 @@ export default function WorkspacePreview() {
                       )}
 
                       {mode === "code" && (
-                        <div className="flex-1 grid grid-cols-1 lg:grid-cols-[238px_1fr] min-h-[340px]">
+                        <div className="grid min-h-[250px] flex-1 grid-cols-1 lg:min-h-[340px] lg:grid-cols-[238px_1fr]">
                           {/* Live synced kinematics code pane */}
                           <div className="bg-[#0b1120] flex flex-col min-w-0 border-b lg:border-b-0 lg:border-r border-slate-800">
                             <div className="h-8 px-3 border-b border-white/10 bg-slate-900/90 flex items-center justify-between text-[10px] font-mono text-slate-300">
@@ -858,7 +891,7 @@ export default function WorkspacePreview() {
                 </div>
 
                 {/* Full 4-tab sidebar (no flashcards) */}
-                <aside className="rounded-[16px] border border-slate-200/80 bg-white flex flex-col overflow-hidden min-h-[340px]">
+                <aside className={`${mobilePanel === "chat" ? "flex" : "hidden"} lg:flex min-w-0 flex-col overflow-hidden rounded-[16px] border border-slate-200/80 bg-white min-h-[320px]`}>
                   <div className="grid grid-cols-4 border-b border-slate-100 p-1.5 gap-1">
                     {(
                       [
@@ -996,21 +1029,22 @@ export default function WorkspacePreview() {
                     )}
                   </div>
                 </aside>
+                </div>
               </div>
             </motion.div>
           </div>
         </motion.div>
 
-        {/* Centered recessed hinge bar between curved lid and aluminum base */}
+        {/* Centered recessed hinge bar, shown only with the full laptop on larger screens */}
         <div
           aria-hidden="true"
-          className="mx-auto w-[72%] h-[5px] sm:h-[6px] bg-gradient-to-b from-[#0b0d11] via-[#1c1f26] to-[#30343d] rounded-b-[4px] -mt-[1px]"
+          className="mx-auto hidden w-[72%] h-[5px] rounded-b-[4px] bg-gradient-to-b from-[#0b0d11] via-[#1c1f26] to-[#30343d] -mt-[1px] sm:block sm:h-[6px]"
         />
 
-        {/* Machined aluminum lower deck lip + thumb notch */}
+        {/* Machined aluminum lower deck lip + thumb notch, desktop only */}
         <div
           aria-hidden="true"
-          className="relative w-full h-[14px] sm:h-[18px] rounded-t-[4px] rounded-b-[14px] sm:rounded-b-[18px] bg-gradient-to-b from-[#f1f3f6] via-[#d7dce4] to-[#acb3bf] border-t border-white/95 shadow-[inset_0_-2px_4px_rgba(15,23,42,0.18),0_22px_44px_-18px_rgba(15,23,42,0.34)] flex justify-center"
+          className="relative hidden w-full rounded-t-[4px] rounded-b-[14px] border-t border-white/95 bg-gradient-to-b from-[#f1f3f6] via-[#d7dce4] to-[#acb3bf] shadow-[inset_0_-2px_4px_rgba(15,23,42,0.18),0_22px_44px_-18px_rgba(15,23,42,0.34)] sm:flex sm:h-[18px] sm:rounded-b-[18px]"
         >
           <div className="w-[92px] sm:w-[132px] h-[5px] sm:h-[7px] rounded-b-[8px] sm:rounded-b-[10px] bg-gradient-to-b from-[#aeb5c2] to-[#d6dbe3] shadow-[inset_0_2px_3px_rgba(15,23,42,0.24)]" />
         </div>
