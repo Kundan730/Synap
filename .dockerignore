@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.env
+.env.*
+.vercel
+out
+build
+coverage
+*.tsbuildinfo
+*.pdf
+*.tex
+.claude
+.codex
+.neon
+tests

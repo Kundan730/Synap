@@ -1939,9 +1939,9 @@ cli.runApp(
   })
 );
 
-// Health check HTTP server for Render/cloud deployments
+// Render's health check listener. LiveKit Cloud uses the agent SDK's own health endpoint.
 const port = process.env.PORT || 8080;
-if (process.env.RENDER || process.env.PORT) {
+if (process.env.RENDER) {
   const server = http.createServer((_req, res) => {
     res.writeHead(200);
     res.end('Agent is running\n');
