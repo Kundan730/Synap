@@ -29,10 +29,10 @@ export const metadata: Metadata = {
       "Learn anything through live AI-powered sessions with real-time visual explanations, diagrams, and personalized teaching.",
     images: [
       {
-        url: "/opengraph-image",
+        url: "/opengraph-image.png",
         width: 1200,
         height: 630,
-        alt: "Synap - a live AI learning workspace with a visual whiteboard and chat",
+        alt: "Synap homepage with its live whiteboard and AI tutor workspace",
       },
     ],
   },
@@ -41,7 +41,7 @@ export const metadata: Metadata = {
     title: "Synap - Real-Time Visual Intelligence for Learning",
     description:
       "Learn anything through live AI-powered sessions with real-time visual explanations, diagrams, and personalized teaching.",
-    images: ["/opengraph-image"],
+    images: ["/opengraph-image.png"],
   },
   keywords: [
     "AI tutor",
