@@ -38,6 +38,7 @@ export async function GET(req: NextRequest) {
   const room = req.nextUrl.searchParams.get("room");
   const rawUsername = req.nextUrl.searchParams.get("username")?.trim() || auth.session.name;
   const topic = req.nextUrl.searchParams.get("topic")?.trim().slice(0, 160) || "";
+  const goal = req.nextUrl.searchParams.get("goal")?.trim().slice(0, 180) || "";
   const uploadId = req.nextUrl.searchParams.get("uploadId")?.trim() || "";
   const rejoin = req.nextUrl.searchParams.get("rejoin") === "true";
   const checkExisting = req.nextUrl.searchParams.get("checkExisting") === "true";
@@ -80,6 +81,7 @@ export async function GET(req: NextRequest) {
   const dispatchMetadata = JSON.stringify({
     ownerId: auth.session.uid,
     ...(topic ? { topic } : {}),
+    ...(goal ? { goal } : {}),
     ...(resolvedUploadId ? { uploadId: resolvedUploadId } : {}),
   });
 

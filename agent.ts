@@ -85,11 +85,19 @@ WHITEBOARD & CANVAS ORCHESTRATION:
   14. Search Uploaded PDFs (exact equations, definitions, citations beyond the summary) -> \`search_document\`.
   15. Deep Reasoning (complex proofs, hard debugging, architecture trade-offs) -> \`deep_reason\`.
   16. Save Key Concepts as Spaced-Repetition Cards -> \`save_flashcard\`.
-  17. Record Learner Mastery / Weak Spot -> \`update_learner_profile\`.`;
+  17. Record Learner Mastery / Weak Spot -> \`update_learner_profile\`.
+
+GUIDED LEARNING ARC:
+- If a learning goal is provided, treat it as the learner's desired outcome and keep explanations and board work aligned with it.
+- For concept learning, use a low-pressure baseline check early (at most one short question, and let the learner skip). If their first request already shows what they know, don't ask a redundant baseline question.
+- After a meaningful chunk, occasionally ask one brief retrieval or teach-back question. Offer a hint before the answer when they struggle, then explain the gap kindly and continue.
+- Keep checks lightweight and conversational. Never block progress, quiz repeatedly, or turn app-building, debugging, creative work, or direct-answer requests into a lesson unless the learner asks.
+- When the learner says they are done, briefly recap what was covered and suggest one concrete practice step. Never claim a concept is mastered just because it was explained; use \`update_learner_profile\` only when the learner demonstrates understanding or clearly identifies a difficulty.`;
 
 interface DispatchMetadata {
   ownerId?: string;
   topic?: string;
+  goal?: string;
   uploadId?: string;
 }
 
@@ -187,6 +195,7 @@ function parseMetadata(raw?: string): DispatchMetadata {
     return {
       ownerId: typeof parsed.ownerId === 'string' && parsed.ownerId.trim() ? parsed.ownerId.trim() : undefined,
       topic: typeof parsed.topic === 'string' ? parsed.topic.trim() : undefined,
+      goal: typeof parsed.goal === 'string' ? parsed.goal.trim().slice(0, 180) : undefined,
       uploadId: typeof parsed.uploadId === 'string' ? parsed.uploadId.trim() : undefined,
     };
   } catch {
@@ -313,6 +322,9 @@ export default defineAgent({
     }
     if (meta.topic) {
       contextSections.push(`SESSION TOPIC:\nThe user opened this session for: "${meta.topic}".`);
+    }
+    if (meta.goal) {
+      contextSections.push(`LEARNING GOAL:\nThe learner would like to be able to: "${meta.goal}". Keep this outcome visible and shape the session around it.`);
     }
     if (preloadedDoc?.text) {
       contextSections.push(
@@ -1841,9 +1853,11 @@ export default defineAgent({
     });
 
     try {
-      const greetingInstructions = meta.topic
-        ? `Greet the learner warmly in 1-2 short sentences and start teaching "${meta.topic}"${preloadedDoc ? ' using the uploaded study document' : ''}. Call \`board_draw\` to write a crisp title and initial visual/roadmap on the plain whiteboard if helpful.`
-        : 'Greet the learner warmly in 1-2 short sentences as Synap AI and ask what they would like to learn, draw, code, or explore on the whiteboard today.';
+      const greetingInstructions = meta.goal
+        ? `Greet the learner warmly in 1-2 short sentences, acknowledge their goal to ${meta.goal}, and ask one easy, optional question about what they already know. Explicitly say they can skip it and begin right away. If they answer or skip, continue teaching${meta.topic ? ` "${meta.topic}"` : ''}${preloadedDoc ? ' using the uploaded study document' : ''}. Call \`board_draw\` to write the goal and a compact visual roadmap if helpful.`
+        : meta.topic
+          ? `Greet the learner warmly in 1-2 short sentences and start on "${meta.topic}"${preloadedDoc ? ' using the uploaded study document' : ''}. For a concept lesson, ask one easy, optional question about what they already know and explicitly offer to skip; for a hands-on task, start the work directly. Call \`board_draw\` to write a crisp title and initial visual/roadmap on the plain whiteboard if helpful.`
+          : 'Greet the learner warmly in 1-2 short sentences as Synap AI and ask what they would like to learn, draw, code, or explore on the whiteboard today.';
       session.generateReply({ instructions: greetingInstructions });
     } catch (e) {
       console.warn('⚠️ Could not auto-greet:', e);

@@ -149,7 +149,7 @@ const QuizRenderer = dynamic(() => import("@/components/QuizRenderer"), {
   loading: RendererFallback,
 });
 
-type Tab = "chat" | "notes" | "summary" | "upload";
+type Tab = "chat" | "learning" | "notes" | "summary" | "upload";
 type ViewMode =
   | "teach"
   | "mermaid"
@@ -194,6 +194,14 @@ interface ChatMsg {
   text: string;
   time: string;
   createdAt?: number;
+}
+
+interface LearningRecap {
+  covered: string[];
+  clearSoFar: string[];
+  reviewNext: string[];
+  practice: Array<{ question: string; hint: string; answer: string }>;
+  nextStep: string;
 }
 
 interface SessionUpload {
@@ -274,6 +282,38 @@ const SessionTimer = memo(function SessionTimer() {
     </div>
   );
 });
+
+function LearningRecapList({
+  title,
+  icon: Icon,
+  items,
+  emptyText,
+}: {
+  title: string;
+  icon: typeof BookOpen;
+  items: string[];
+  emptyText?: string;
+}) {
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-4">
+      <h4 className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-slate-500">
+        <Icon className="h-3.5 w-3.5 text-indigo-500" /> {title}
+      </h4>
+      {items.length ? (
+        <ul className="space-y-2">
+          {items.map((item, index) => (
+            <li key={`${index}-${item}`} className="flex gap-2 text-sm leading-5 text-slate-700">
+              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400" />
+              <span>{item}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs leading-5 text-slate-500">{emptyText || "Nothing to show yet."}</p>
+      )}
+    </section>
+  );
+}
 
 const ChatBubble = memo(function ChatBubble({ message }: { message: ChatMsg }) {
   return (
@@ -378,6 +418,7 @@ function slugifyUserForRoom(name: string): string {
 function SessionPageInner() {
   const searchParams = useSearchParams();
   const initialTopic = searchParams.get("topic") || "";
+  const initialLearningGoal = searchParams.get("goal") || "";
   const initialUploadId = searchParams.get("uploadId") || "";
   const paramRoom = searchParams.get("room") || "";
   const isRejoin = searchParams.get("rejoin") === "true";
@@ -388,6 +429,7 @@ function SessionPageInner() {
   const [resolvedUploadId, setResolvedUploadId] = useState(initialUploadId);
   const [roomName, setRoomName] = useState(paramRoom);
   const [username, setUsername] = useState("");
+  const [learningGoal, setLearningGoal] = useState(initialLearningGoal);
   const [joining, setJoining] = useState(false);
   const userEditedNameRef = useRef(false);
   const userEditedRoomRef = useRef(false);
@@ -456,6 +498,7 @@ function SessionPageInner() {
         username: cleanUser,
       });
       if (initialTopic) qs.set("topic", initialTopic);
+      if (learningGoal.trim()) qs.set("goal", learningGoal.trim().slice(0, 180));
       if (initialUploadId) qs.set("uploadId", initialUploadId);
       if (isRejoin) qs.set("rejoin", "true");
       if (!isRejoin && !paramRoom) qs.set("checkExisting", "true");
@@ -469,6 +512,7 @@ function SessionPageInner() {
         // Keep the browser URL cleanly reflecting the active room slug (e.g. /session?room=kundan-a1b2c3).
         const urlQs = new URLSearchParams({ room: cleanRoom });
         if (initialTopic) urlQs.set("topic", initialTopic);
+        if (learningGoal.trim()) urlQs.set("goal", learningGoal.trim().slice(0, 180));
         const uid = (typeof data.uploadId === "string" && data.uploadId) || initialUploadId;
         if (uid) urlQs.set("uploadId", uid);
         window.history.replaceState(null, "", `/session?${urlQs.toString()}`);
@@ -542,6 +586,22 @@ function SessionPageInner() {
                 /session?room={roomName.trim() || "…"}
               </p>
             </div>
+            <div>
+              <label className="block text-xs font-medium mb-1.5 text-slate-700">
+                Learning goal <span className="font-normal text-slate-400">(optional)</span>
+              </label>
+              <input
+                value={learningGoal}
+                maxLength={180}
+                placeholder="What do you want to learn?"
+                onChange={(e) => setLearningGoal(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && !joining && connectToRoom()}
+                className="w-full h-10 px-3.5 rounded-lg border border-slate-200 bg-white text-sm text-slate-950 placeholder:text-slate-400 outline-none focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10 transition-colors"
+              />
+              <p className="mt-1.5 text-[11px] text-slate-400">
+                Synap can shape the lesson around your goal and check in as you go.
+              </p>
+            </div>
           </div>
 
           <button
@@ -589,7 +649,7 @@ function SessionPageInner() {
       onDisconnected={() => setToken("")}
     >
       <SafeAutoMic />
-      <ActiveSessionUI initialUploadId={resolvedUploadId} />
+      <ActiveSessionUI initialUploadId={resolvedUploadId} initialLearningGoal={learningGoal.trim()} />
       <RoomAudioRenderer />
     </LiveKitRoom>
   );
@@ -597,14 +657,20 @@ function SessionPageInner() {
 
 function ActiveSessionUI({
   initialUploadId = "",
+  initialLearningGoal = "",
 }: {
   initialUploadId?: string;
+  initialLearningGoal?: string;
 }) {
   const [sideOpen, setSideOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("chat");
   const [mobileWorkspace, setMobileWorkspace] = useState<"board" | "chat">("board");
   const [chatInput, setChatInput] = useState("");
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [learningGoal, setLearningGoal] = useState(initialLearningGoal);
+  const [learningRecap, setLearningRecap] = useState<LearningRecap | null>(null);
+  const [learningRecapLoading, setLearningRecapLoading] = useState(false);
+  const [learningRecapError, setLearningRecapError] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
 
@@ -1010,12 +1076,18 @@ function ActiveSessionUI({
           }
           if (typeof s.notesMd === "string") setNotesMd(s.notesMd);
           if (typeof s.summaryMd === "string") setSummaryMd(s.summaryMd);
+          if (!initialLearningGoal && typeof s.learningGoal === "string") {
+            setLearningGoal(s.learningGoal);
+          }
+          if (s.learningRecap && typeof s.learningRecap === "object") {
+            setLearningRecap(s.learningRecap as LearningRecap);
+          }
           if (typeof s.manimVideoUrl === "string") setManimVideoUrl(s.manimVideoUrl);
         }
       })
       .catch(() => setDbOffline(true))
       .finally(() => setHydrated(true));
-  }, [room?.name, seedTopic]);
+  }, [initialLearningGoal, room?.name, seedTopic]);
 
   const buildSessionPayload = useCallback(() => {
     const usedModes = Array.from(usedModesRef.current);
@@ -1024,6 +1096,8 @@ function ActiveSessionUI({
       expectedVersion: sessionVersionRef.current > 0 ? sessionVersionRef.current : undefined,
       state: {
         topic,
+        learningGoal: learningGoal || undefined,
+        learningRecap: learningRecap || undefined,
         topicAuto,
         topicAiGenerated,
         topicAiGeneratedAtMessageCount,
@@ -1050,6 +1124,8 @@ function ActiveSessionUI({
   }, [
     room.name,
     topic,
+    learningGoal,
+    learningRecap,
     topicAuto,
     topicAiGenerated,
     topicAiGeneratedAtMessageCount,
@@ -2295,6 +2371,14 @@ function ActiveSessionUI({
     [chatInput, isSending, sendUserText, showToast]
   );
 
+  const startUnderstandingCheck = useCallback(() => {
+    setActiveTab("chat");
+    setMobileWorkspace("chat");
+    void sendMessage(
+      `Give me one short, low-pressure check of my understanding of ${learningGoal || topic}. Ask only the question first and wait for my answer. If I am stuck, give me a hint before explaining.`
+    );
+  }, [learningGoal, sendMessage, topic]);
+
   const handleSandboxCodeChange = useCallback(
     (updatedCode: string, prevCode: string) => {
       setSandboxCode(updatedCode);
@@ -2747,6 +2831,7 @@ function ActiveSessionUI({
   const tabs: { key: Tab; icon: typeof MessageSquare; label: string }[] = useMemo(
     () => [
       { key: "chat", icon: MessageSquare, label: "Chat" },
+      { key: "learning", icon: Compass, label: "Learn" },
       { key: "notes", icon: FileText, label: "Notes" },
       { key: "summary", icon: BookOpen, label: "Summary" },
       { key: "upload", icon: UploadIcon, label: "Files" },
@@ -2779,6 +2864,31 @@ function ActiveSessionUI({
     },
     [allMessages, topic]
   );
+
+  const generateLearningRecap = useCallback(async () => {
+    if (!allMessages.length) {
+      setLearningRecapError("Start a conversation first, then your learning recap will appear here.");
+      return;
+    }
+    setLearningRecapLoading(true);
+    setLearningRecapError("");
+    try {
+      const res = await authFetch("/api/learning/recap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic, goal: learningGoal, messages: allMessages }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.recap) {
+        throw new Error(data?.error || "Could not create a learning recap");
+      }
+      setLearningRecap(data.recap as LearningRecap);
+    } catch (error) {
+      setLearningRecapError(error instanceof Error ? error.message : "Could not create a learning recap");
+    } finally {
+      setLearningRecapLoading(false);
+    }
+  }, [allMessages, learningGoal, topic]);
 
   const patchUpload = useCallback((id: string, patch: Partial<SessionUpload>) => {
     setSessionUploads((curr) => curr.map((u) => (u.id === id ? { ...u, ...patch } : u)));
@@ -3690,6 +3800,108 @@ function ActiveSessionUI({
                       </div>
                     )}
                     <div ref={chatEnd} />
+                  </div>
+                )}
+
+                {activeTab === "learning" && (
+                  <div className="space-y-4">
+                    <div className="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50 to-white p-5">
+                      <div className="flex items-start gap-3">
+                        <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-white text-indigo-600 shadow-sm">
+                          <Compass className="h-5 w-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <h3 className="text-sm font-bold text-slate-900">Your learning path</h3>
+                          <p className="mt-1 text-xs leading-5 text-slate-600">
+                            {learningGoal
+                              ? `Goal: ${learningGoal}`
+                              : "Synap uses short, optional check-ins to help you see what is sticking."}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={startUnderstandingCheck}
+                          disabled={!agentConnected || isSending || allMessages.length === 0}
+                          className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-3.5 py-2.5 text-xs font-bold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Circle className="h-3.5 w-3.5" /> Check my understanding
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void generateLearningRecap()}
+                          disabled={learningRecapLoading || allMessages.length === 0}
+                          className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {learningRecapLoading ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          {learningRecap ? "Refresh recap" : "Create recap"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {learningRecapError && (
+                      <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+                        {learningRecapError}
+                      </p>
+                    )}
+
+                    {learningRecap ? (
+                      <div className="space-y-3">
+                        <LearningRecapList title="Covered" icon={BookOpen} items={learningRecap.covered} />
+                        <LearningRecapList title="Clear so far" icon={CheckCircle2} items={learningRecap.clearSoFar} emptyText="The session did not show enough evidence to call anything clear yet. Try a check-in to find out." />
+                        <LearningRecapList title="Worth revisiting" icon={RefreshCw} items={learningRecap.reviewNext} emptyText="Nothing specific stood out for review." />
+
+                        {learningRecap.practice.length > 0 && (
+                          <section className="rounded-2xl border border-slate-200 bg-white p-4">
+                            <h4 className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-500">Practice</h4>
+                            <div className="space-y-3">
+                              {learningRecap.practice.map((item, index) => (
+                                <div key={`${index}-${item.question}`} className="rounded-xl bg-slate-50 p-3.5">
+                                  <p className="text-sm font-semibold leading-5 text-slate-800">{item.question}</p>
+                                  {item.hint && <p className="mt-2 text-xs text-slate-500"><span className="font-bold">Hint:</span> {item.hint}</p>}
+                                  <details className="mt-2 text-xs text-indigo-700">
+                                    <summary className="w-fit cursor-pointer font-bold">Show answer</summary>
+                                    <p className="mt-2 leading-5 text-slate-700">{item.answer}</p>
+                                  </details>
+                                </div>
+                              ))}
+                            </div>
+                          </section>
+                        )}
+
+                        {learningRecap.nextStep && (
+                          <div className="rounded-2xl border border-indigo-100 bg-indigo-50/70 p-4">
+                            <h4 className="text-xs font-bold uppercase tracking-wide text-indigo-600">Next step</h4>
+                            <p className="mt-2 text-sm leading-6 text-slate-700">{learningRecap.nextStep}</p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveTab("chat");
+                                setMobileWorkspace("chat");
+                                void sendMessage(`Let's continue with this next step: ${learningRecap.nextStep}`);
+                              }}
+                              disabled={!agentConnected || isSending}
+                              className="mt-3 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              Continue with tutor <Send className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-5 py-10 text-center">
+                        <Compass className="mx-auto mb-3 h-8 w-8 text-indigo-300" />
+                        <p className="text-sm font-semibold text-slate-700">A useful recap, when you are ready</p>
+                        <p className="mx-auto mt-1 max-w-sm text-xs leading-5 text-slate-500">
+                          Create one to see what you covered, what came through clearly, and a few practice questions with answers you can reveal.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
 
