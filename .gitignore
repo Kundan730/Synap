@@ -43,3 +43,7 @@ next-env.d.ts
 # claude code worktrees
 .claude/
 .neon
+
+# unrelated local research paper files
+EoL_PV_Recycling_Research_Paper.pdf
+EoL_PV_Recycling_Research_Paper.tex
