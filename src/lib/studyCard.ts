@@ -1,5 +1,5 @@
 /**
- * Pure Canvas 2D visual study card / cheat-sheet image generator.
+ * Pure Canvas 2D visual study note / cheat-sheet image generator.
  * Replaces text-only flashcards with a crisp shareable PNG combining topic,
  * key bullet takeaways, and optional whiteboard snapshot thumbnail.
  */
@@ -105,6 +105,7 @@ export async function renderStudyCardPngDataUrl(input: StudyCardInput): Promise<
 
   const width = 1080;
   const pad = 64;
+  const windowChromeHeight = 76;
   const innerW = width - pad * 2;
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -122,32 +123,69 @@ export async function renderStudyCardPngDataUrl(input: StudyCardInput): Promise<
   const imgBoxH = boardImg ? Math.min(440, Math.round((boardImg.height / Math.max(1, boardImg.width)) * innerW)) : 0;
 
   const height = Math.max(
-    760,
-    pad + 54 + titleLines.length * 54 + 24 + (imgBoxH > 0 ? imgBoxH + 40 : 0) + (bulletsHeight > 0 ? bulletsHeight + 48 : 80) + 92
+    800,
+    pad +
+      windowChromeHeight +
+      54 +
+      titleLines.length * 54 +
+      24 +
+      (imgBoxH > 0 ? imgBoxH + 40 : 0) +
+      (bulletsHeight > 0 ? bulletsHeight + 48 : 80) +
+      92
   );
   canvas.height = height;
 
-  // Clean editorial paper background
-  ctx.fillStyle = "#f8fafc";
+  // A quiet desktop surface frames the note window.
+  ctx.fillStyle = "#eef2f7";
   ctx.fillRect(0, 0, width, height);
 
-  // Outer crisp white card
+  // Mac-style note window with a restrained title bar.
+  ctx.save();
+  ctx.shadowColor = "rgba(15, 23, 42, 0.14)";
+  ctx.shadowBlur = 36;
+  ctx.shadowOffsetY = 14;
   ctx.fillStyle = "#ffffff";
   roundRect(ctx, 28, 28, width - 56, height - 56, 28);
   ctx.fill();
+  ctx.restore();
+
   ctx.strokeStyle = "#e2e8f0";
   ctx.lineWidth = 2;
+  roundRect(ctx, 28, 28, width - 56, height - 56, 28);
   ctx.stroke();
 
-  // Accent bar
-  ctx.fillStyle = "#4f46e5";
-  roundRect(ctx, pad, pad - 4, 56, 6, 3);
-  ctx.fill();
+  ctx.save();
+  roundRect(ctx, 28, 28, width - 56, height - 56, 28);
+  ctx.clip();
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillRect(28, 28, width - 56, windowChromeHeight);
+  ctx.restore();
 
-  let y = pad + 32;
+  ctx.strokeStyle = "#e2e8f0";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(29, 28 + windowChromeHeight);
+  ctx.lineTo(width - 29, 28 + windowChromeHeight);
+  ctx.stroke();
+
+  const windowLights = ["#ff5f57", "#febc2e", "#28c840"];
+  windowLights.forEach((color, index) => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(62 + index * 28, 66, 9, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  ctx.fillStyle = "#64748b";
+  ctx.font = "600 18px system-ui, -apple-system, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("Synap Notes", width / 2, 72);
+  ctx.textAlign = "left";
+
+  let y = pad + windowChromeHeight + 32;
   ctx.fillStyle = "#64748b";
   ctx.font = "700 16px system-ui, -apple-system, sans-serif";
-  ctx.fillText((input.subtitle || "SYNAP VISUAL STUDY CARD").toUpperCase(), pad, y);
+  ctx.fillText((input.subtitle || "SYNAP STUDY NOTE").toUpperCase(), pad, y);
   y += 46;
 
   ctx.fillStyle = "#0f172a";

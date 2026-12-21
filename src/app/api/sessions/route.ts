@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
 import { guardApiRequestAsync } from "@/lib/security";
+import {
+  deriveSessionTitle,
+  shouldAutoGenerateSessionTitle,
+  shouldGenerateContextTitle,
+} from "@/lib/sessionTitle";
 
 export async function GET(req: NextRequest) {
   const auth = requireAuth(req);
@@ -25,6 +30,7 @@ export async function GET(req: NextRequest) {
       ? await query<{
           room: string;
           topic: string;
+          title_context: unknown;
           upload_id: string | null;
           view_mode: string;
           used_modes: string[] | null;
@@ -33,7 +39,17 @@ export async function GET(req: NextRequest) {
           share_token: string | null;
           updated_at: Date;
         }>(
-          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
+          `SELECT room, topic,
+                  jsonb_build_object(
+                    'topicAuto', state -> 'topicAuto',
+                    'topicAiGenerated', state -> 'topicAiGenerated',
+                    'topicAiGeneratedAtMessageCount', state -> 'topicAiGeneratedAtMessageCount',
+                    'messages', state -> 'messages',
+                    'summaryMd', state -> 'summaryMd',
+                    'notesMd', state -> 'notesMd',
+                    'quizData', state -> 'quizData'
+                  ) AS title_context,
+                  upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
            FROM sessions
            WHERE owner_id = $1 AND updated_at < $2
            ORDER BY updated_at DESC
@@ -43,6 +59,7 @@ export async function GET(req: NextRequest) {
       : await query<{
           room: string;
           topic: string;
+          title_context: unknown;
           upload_id: string | null;
           view_mode: string;
           used_modes: string[] | null;
@@ -51,7 +68,17 @@ export async function GET(req: NextRequest) {
           share_token: string | null;
           updated_at: Date;
         }>(
-          `SELECT room, topic, upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
+          `SELECT room, topic,
+                  jsonb_build_object(
+                    'topicAuto', state -> 'topicAuto',
+                    'topicAiGenerated', state -> 'topicAiGenerated',
+                    'topicAiGeneratedAtMessageCount', state -> 'topicAiGeneratedAtMessageCount',
+                    'messages', state -> 'messages',
+                    'summaryMd', state -> 'summaryMd',
+                    'notesMd', state -> 'notesMd',
+                    'quizData', state -> 'quizData'
+                  ) AS title_context,
+                  upload_id, view_mode, used_modes, message_count, thumbnail, share_token, updated_at
            FROM sessions
            WHERE owner_id = $1
            ORDER BY updated_at DESC
@@ -66,17 +93,35 @@ export async function GET(req: NextRequest) {
         ? new Date(page[page.length - 1].updated_at).toISOString()
         : null;
 
-    const sessions = page.map((s) => ({
-      room: s.room,
-      topic: s.topic || s.room,
-      uploadId: s.upload_id ?? null,
-      messageCount: Number(s.message_count ?? 0),
-      updatedAt: s.updated_at,
-      viewMode: s.view_mode || "mermaid",
-      usedModes: Array.isArray(s.used_modes) ? s.used_modes : undefined,
-      thumbnail: s.thumbnail ?? null,
-      shareToken: s.share_token ?? null,
-    }));
+    const sessions = page.map((s) => {
+      const titlePending = shouldGenerateContextTitle(s.title_context, s.topic);
+      const generatedTitleIsCurrent =
+        !!s.title_context &&
+        typeof s.title_context === "object" &&
+        !Array.isArray(s.title_context) &&
+        (s.title_context as Record<string, unknown>).topicAiGenerated === true &&
+        !titlePending;
+      const topic = generatedTitleIsCurrent
+        ? s.topic || "General Learning"
+        : deriveSessionTitle(
+            s.topic,
+            s.title_context,
+            undefined,
+            shouldAutoGenerateSessionTitle(s.topic, s.title_context)
+          );
+      return {
+        room: s.room,
+        topic,
+        titlePending,
+        uploadId: s.upload_id ?? null,
+        messageCount: Number(s.message_count ?? 0),
+        updatedAt: s.updated_at,
+        viewMode: s.view_mode || "mermaid",
+        usedModes: Array.isArray(s.used_modes) ? s.used_modes : undefined,
+        thumbnail: s.thumbnail ?? null,
+        shareToken: s.share_token ?? null,
+      };
+    });
 
     return NextResponse.json({ sessions, nextCursor, limit });
   } catch (e) {

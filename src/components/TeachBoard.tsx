@@ -2372,7 +2372,7 @@ export default function TeachBoard({
 
           <div className={`w-px h-4 mx-1 shrink-0 ${isDark ? "bg-slate-700" : "bg-slate-200"}`} />
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {INK_SWATCHES.map((sw) => (
               <button
                 key={sw.key}
@@ -2380,9 +2380,10 @@ export default function TeachBoard({
                 onClick={() => setInkColor(sw.key)}
                 title={sw.label}
                 aria-label={`Ink color ${sw.label}`}
-                className={`w-3.5 h-3.5 rounded-full cursor-pointer transition-transform shrink-0 ${
+                aria-pressed={inkColor === sw.key}
+                className={`w-3.5 h-3.5 rounded-full cursor-pointer transition-all duration-150 shrink-0 ${
                   inkColor === sw.key
-                    ? `scale-125 ring-2 ring-offset-1 ${isDark ? "ring-white ring-offset-slate-900" : "ring-slate-900"}`
+                    ? `ring-2 ring-offset-2 ${isDark ? "ring-white ring-offset-slate-900" : "ring-slate-900"}`
                     : "opacity-80 hover:opacity-100"
                 }`}
                 style={{ backgroundColor: isDark ? sw.dark : sw.light }}

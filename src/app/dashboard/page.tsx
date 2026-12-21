@@ -22,6 +22,7 @@ interface SessionSummary {
   messageCount: number;
   updatedAt: string;
   viewMode: string | null;
+  titlePending?: boolean;
   thumbnail?: string | null;
   shareToken?: string | null;
 }
@@ -58,6 +59,36 @@ export default function DashboardPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const generateContextTitles = useCallback(async (rows: SessionSummary[], signal?: AbortSignal) => {
+    const rooms = rows.filter((session) => session.titlePending).map((session) => session.room);
+    if (rooms.length === 0) return;
+    try {
+      const response = await authFetch("/api/sessions/titles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rooms }),
+        signal,
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        titles?: Array<{ room: string; title: string }>;
+      };
+      const titles = new Map((data.titles ?? []).map((item) => [item.room, item.title]));
+      if (titles.size === 0) return;
+      setSessions((current) =>
+        current?.map((session) =>
+          titles.has(session.room)
+            ? { ...session, topic: titles.get(session.room) ?? session.topic, titlePending: false }
+            : session
+        ) ?? current
+      );
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        console.warn("Could not generate contextual session titles", error);
+      }
+    }
+  }, []);
+
   const [profile, setProfile] = useState<LearnerProfile>({
     preferredStyle: "visual",
     masteredConcepts: [],
@@ -84,6 +115,7 @@ export default function DashboardPage() {
       };
       setSessions(sessJson.sessions ?? []);
       setNextCursor(sessJson.nextCursor ?? null);
+      void generateContextTitles(sessJson.sessions ?? [], signal);
 
       if (memRes.ok) {
         const memJson = (await memRes.json()) as { profile?: Partial<LearnerProfile> };
@@ -100,7 +132,7 @@ export default function DashboardPage() {
       setLoadError(e instanceof Error ? e.message : "Failed to load dashboard data");
       setSessions([]);
     }
-  }, []);
+  }, [generateContextTitles]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -128,6 +160,7 @@ export default function DashboardPage() {
       };
       setSessions((curr) => [...(curr ?? []), ...(data.sessions ?? [])]);
       setNextCursor(data.nextCursor ?? null);
+      void generateContextTitles(data.sessions ?? []);
     } finally {
       setLoadingMore(false);
     }

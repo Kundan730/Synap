@@ -65,6 +65,11 @@ import {
 } from "@/lib/export";
 import { renderStudyCardPngDataUrl } from "@/lib/studyCard";
 import {
+  DEFAULT_SESSION_TITLE,
+  deriveSessionTitle,
+  isLikelyAutoSessionTitle,
+} from "@/lib/sessionTitle";
+import {
   BoardActionSchema,
   type BoardAction,
   type BoardActionEnvelope,
@@ -621,7 +626,10 @@ function ActiveSessionUI({
 
   const sp = useSearchParams();
   const seedTopic = sp.get("topic") || "";
-  const [topic, setTopic] = useState(seedTopic || "General Learning");
+  const [baseTopic, setTopic] = useState(seedTopic || DEFAULT_SESSION_TITLE);
+  const [topicAuto, setTopicAuto] = useState(!seedTopic);
+  const [topicAiGenerated, setTopicAiGenerated] = useState(false);
+  const [topicAiGeneratedAtMessageCount, setTopicAiGeneratedAtMessageCount] = useState(0);
 
   const [viewMode, setViewMode] = useState<ViewMode>("teach");
   const [teachActions, setTeachActions] = useState<BoardActionEnvelope[]>([]);
@@ -906,6 +914,35 @@ function ActiveSessionUI({
     return coalesceChatMessages(sorted);
   }, [messages, orderedUserTurns, orderedAgentTurns, voiceAssistant.state]);
 
+  const topic = useMemo(
+    () =>
+      topicAuto
+        ? topicAiGenerated && allMessages.length < topicAiGeneratedAtMessageCount + 8
+          ? baseTopic
+          : deriveSessionTitle(
+            baseTopic,
+            {
+              messages: allMessages,
+              notesMd,
+              summaryMd,
+              quizData,
+            },
+            undefined,
+            true
+          )
+        : baseTopic,
+    [
+      baseTopic,
+      topicAuto,
+      topicAiGenerated,
+      topicAiGeneratedAtMessageCount,
+      allMessages,
+      notesMd,
+      summaryMd,
+      quizData,
+    ]
+  );
+
   // Postgres session hydration + debounced save (finalized state only)
   const [hydrated, setHydrated] = useState(false);
 
@@ -930,9 +967,27 @@ function ActiveSessionUI({
         if (typeof data?.shareToken === "string" && data.shareToken) {
           setShareToken(data.shareToken);
         }
+        if (!seedTopic && typeof data?.topic === "string" && data.topic) {
+          setTopic(data.topic);
+        }
         if (data?.state) {
           const s = data.state;
+          if (!seedTopic) {
+            setTopicAuto(
+              typeof data.topicAuto === "boolean"
+                ? data.topicAuto
+                : typeof s.topicAuto === "boolean"
+                  ? s.topicAuto
+                  : isLikelyAutoSessionTitle(data.topic || s.topic, s)
+            );
+          }
           if (typeof s.topic === "string" && s.topic && !seedTopic) setTopic(s.topic);
+          setTopicAiGenerated(s.topicAiGenerated === true);
+          setTopicAiGeneratedAtMessageCount(
+            typeof s.topicAiGeneratedAtMessageCount === "number"
+              ? s.topicAiGeneratedAtMessageCount
+              : 0
+          );
           if (Array.isArray(s.usedModes)) {
             for (const m of s.usedModes) usedModesRef.current.add(m as ViewMode);
           }
@@ -968,6 +1023,9 @@ function ActiveSessionUI({
       expectedVersion: sessionVersionRef.current > 0 ? sessionVersionRef.current : undefined,
       state: {
         topic,
+        topicAuto,
+        topicAiGenerated,
+        topicAiGeneratedAtMessageCount,
         ...(uploadIdRef.current ? { uploadId: uploadIdRef.current } : {}),
         messages: allMessages,
         mermaidCode,
@@ -991,6 +1049,9 @@ function ActiveSessionUI({
   }, [
     room.name,
     topic,
+    topicAuto,
+    topicAiGenerated,
+    topicAiGeneratedAtMessageCount,
     allMessages,
     mermaidCode,
     viewMode,
@@ -2216,12 +2277,7 @@ function ActiveSessionUI({
         time: formatTimeFromMs(now),
         createdAt: now,
       };
-      setMessages((m) => {
-        if (m.length <= 1 && topic === "General Learning") {
-          setTopic(text.slice(0, 50));
-        }
-        return [...m, userMsg];
-      });
+      setMessages((m) => [...m, userMsg]);
       if (override === undefined) setChatInput("");
 
       setIsSending(true);
@@ -2235,7 +2291,7 @@ function ActiveSessionUI({
         setIsSending(false);
       }
     },
-    [chatInput, isSending, sendUserText, showToast, topic]
+    [chatInput, isSending, sendUserText, showToast]
   );
 
   const handleSandboxCodeChange = useCallback(
@@ -2564,7 +2620,7 @@ function ActiveSessionUI({
               .map((m) => `- ${m.text}`)
               .join("\n"),
           snapshotDataUrl: boardSnap?.dataUrl,
-          subtitle: scope === "notes" ? "Session Notes Card" : "Session Summary Card",
+          subtitle: scope === "notes" ? "Session Notes" : "Session Summary",
         });
         if (!pngUrl) throw new Error("Canvas export failed");
         const a = document.createElement("a");
@@ -2870,10 +2926,12 @@ function ActiveSessionUI({
           {dbOffline && (
             <button
               onClick={() => void retrySessionSync()}
-              className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-bold px-3 py-1.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
-              title="Database unreachable; click to retry sync"
+              className="hidden md:inline-flex items-center gap-2 text-[11px] font-semibold text-amber-700 hover:text-amber-900 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 focus-visible:ring-offset-2 rounded-sm"
+              title="Session changes are not syncing. Click to retry."
+              aria-label="Session sync paused. Click to retry."
             >
-              <AlertTriangle className="w-3.5 h-3.5" /> Local-only mode
+              <span className="w-2 h-2 rounded-full bg-amber-500" aria-hidden="true" />
+              Sync paused
             </button>
           )}
           <span className="text-xs hidden sm:block truncate max-w-[180px] text-slate-500 bg-white border border-slate-200/80 px-4 py-2.5 rounded-full shadow-sm font-semibold">
@@ -3610,7 +3668,7 @@ function ActiveSessionUI({
                           onClick={() => void exportVisualStudyCard("notes")}
                           disabled={cardExportBusy}
                           className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
-                          title="Download visual study card image (.png)"
+                          title="Download Mac-style study note image (.png)"
                         >
                           {cardExportBusy ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -3681,7 +3739,7 @@ function ActiveSessionUI({
                           onClick={() => void exportVisualStudyCard("summary")}
                           disabled={cardExportBusy}
                           className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
-                          title="Download visual study card image (.png)"
+                          title="Download Mac-style study note image (.png)"
                         >
                           {cardExportBusy ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -3890,7 +3948,7 @@ function ActiveSessionUI({
                     </div>
                   )}
 
-                  <div className="flex gap-3">
+                  <div className="flex items-center gap-3">
                     <input
                       value={chatInput}
                       onChange={(e) => setChatInput(e.target.value)}
@@ -3907,12 +3965,13 @@ function ActiveSessionUI({
                     <button
                       onClick={() => void sendMessage()}
                       disabled={isSending || !chatInput.trim()}
-                      className="w-14 h-14 rounded-2xl flex items-center justify-center border-0 bg-slate-900 text-white shadow-md shadow-slate-900/20 disabled:opacity-40 hover:bg-black transition-colors cursor-pointer"
+                      aria-label="Send message"
+                      className="w-12 h-12 shrink-0 rounded-full flex items-center justify-center border-0 bg-indigo-600 text-white shadow-md shadow-indigo-600/20 enabled:hover:bg-indigo-700 enabled:active:scale-95 disabled:bg-slate-100 disabled:text-slate-500 disabled:shadow-none disabled:cursor-not-allowed transition-all cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-indigo-100"
                     >
                       {isSending ? (
                         <Loader2 className="w-5 h-5 animate-spin" />
                       ) : (
-                        <Send className="w-5 h-5 ml-1" />
+                        <Send className="w-5 h-5" />
                       )}
                     </button>
                   </div>
@@ -3928,7 +3987,7 @@ function ActiveSessionUI({
         <div className="flex items-center gap-1.5 bg-slate-900/[0.045] rounded-full p-1">
           <TrackToggle
             source={Track.Source.Microphone}
-            className="w-11 h-11 rounded-full border-0 flex items-center justify-center transition-all cursor-pointer bg-white text-slate-700 hover:bg-slate-50 data-[state=off]:bg-red-500 data-[state=off]:text-white shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 focus-visible:ring-offset-1"
+            className="w-11 h-11 !rounded-full border-0 flex items-center justify-center transition-all cursor-pointer bg-white text-slate-700 hover:bg-slate-50 data-[state=off]:bg-red-500 data-[state=off]:text-white shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/50 focus-visible:ring-offset-1"
           />
 
           <button
@@ -4042,7 +4101,7 @@ function ActiveSessionUI({
 
         <div className="w-[1px] h-6 bg-black/10 mx-1" />
 
-        <DisconnectButton className="w-11 h-11 rounded-[22px] border-0 bg-red-50 text-red-600 flex items-center justify-center hover:bg-red-500 hover:text-white transition-all cursor-pointer shadow-sm group">
+        <DisconnectButton className="w-11 h-11 !rounded-full border-0 bg-red-50 text-red-600 flex items-center justify-center hover:bg-red-500 hover:text-white transition-all cursor-pointer shadow-sm group">
           <PhoneOff className="w-4 h-4 transition-transform group-hover:scale-110" />
         </DisconnectButton>
       </div>

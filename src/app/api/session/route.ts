@@ -8,6 +8,11 @@ import {
   isSafeRoom,
   readJsonBody,
 } from "@/lib/security";
+import {
+  deriveSessionTitle,
+  shouldAutoGenerateSessionTitle,
+  shouldGenerateContextTitle,
+} from "@/lib/sessionTitle";
 
 import { BoardActionSchema } from "@/lib/teachBoard";
 
@@ -44,6 +49,9 @@ const MessageSchema = z.object({
 
 const SessionStateSchema = z.object({
   topic: z.string().max(160).optional(),
+  topicAuto: z.boolean().optional(),
+  topicAiGenerated: z.boolean().optional(),
+  topicAiGeneratedAtMessageCount: z.number().int().nonnegative().optional(),
   uploadId: z.string().max(64).optional(),
   messages: z.array(MessageSchema).max(500).optional(),
   mermaidCode: z.string().max(30_000).optional(),
@@ -105,13 +113,28 @@ export async function GET(req: NextRequest) {
     if (!row) {
       return NextResponse.json({ state: null, version: 0, updatedAt: null, shareToken: null });
     }
+    const savedState =
+      row.state && typeof row.state === "object" && !Array.isArray(row.state)
+        ? (row.state as Record<string, unknown>)
+        : {};
+    const topicAuto = shouldAutoGenerateSessionTitle(row.topic, savedState);
+    const titlePending = shouldGenerateContextTitle(savedState, row.topic);
+    const topic =
+      savedState.topicAiGenerated === true && !titlePending
+        ? row.topic || deriveSessionTitle(row.topic, row.state, undefined, topicAuto)
+        : deriveSessionTitle(row.topic, row.state, undefined, topicAuto);
+    const state =
+      row.state && typeof row.state === "object" && !Array.isArray(row.state)
+        ? { ...savedState, topic, topicAuto }
+        : row.state;
     return NextResponse.json({
-      state: row.state ?? null,
+      state: state ?? null,
       version: Number(row.version ?? 1),
       updatedAt: row.updated_at ?? null,
       createdAt: row.created_at ?? null,
       uploadId: row.upload_id ?? null,
-      topic: row.topic ?? null,
+      topic,
+      topicAuto,
       shareToken: row.share_token ?? null,
     });
   } catch (e) {
@@ -169,7 +192,9 @@ export async function POST(req: NextRequest) {
       owner_id: string;
       version: number;
       used_modes: string[] | null;
-    }>(`SELECT owner_id, version, used_modes FROM sessions WHERE room = $1 LIMIT 1`, [room]);
+      topic: string | null;
+      state: unknown;
+    }>(`SELECT owner_id, version, used_modes, topic, state FROM sessions WHERE room = $1 LIMIT 1`, [room]);
     const existing = existingRes.rows[0];
 
     if (existing && existing.owner_id !== auth.session.uid) {
@@ -190,8 +215,23 @@ export async function POST(req: NextRequest) {
     }
 
     const messages = validState.messages ?? [];
-    const firstUserMsg = messages.find((m) => m.role === "user")?.text;
-    const topic = (validState.topic || firstUserMsg || room).slice(0, 80);
+    const topicAuto = shouldAutoGenerateSessionTitle(validState.topic, validState);
+    const existingState =
+      existing?.state && typeof existing.state === "object" && !Array.isArray(existing.state)
+        ? (existing.state as Record<string, unknown>)
+        : {};
+    const generatedAt = Number(
+      validState.topicAiGeneratedAtMessageCount ?? existingState.topicAiGeneratedAtMessageCount
+    );
+    const hasGeneratedTitle =
+      validState.topicAiGenerated === true || existingState.topicAiGenerated === true;
+    const titleIsFresh =
+      topicAuto && hasGeneratedTitle && Number.isFinite(generatedAt) && messages.length < generatedAt + 8;
+    const topicAiGenerated = titleIsFresh;
+    const topicAiGeneratedAtMessageCount = titleIsFresh ? generatedAt : undefined;
+    const topic = titleIsFresh
+      ? existing?.topic || validState.topic || "General Learning"
+      : deriveSessionTitle(validState.topic, validState, existing?.topic, topicAuto);
     const uploadId = validState.uploadId && isSafeId(validState.uploadId) ? validState.uploadId : null;
 
     const mergedModes = Array.from(
@@ -204,7 +244,14 @@ export async function POST(req: NextRequest) {
 
     const now = new Date();
     const nextVersion = currVersion + 1;
-    const nextState = { ...validState, usedModes: mergedModes };
+    const nextState = {
+      ...validState,
+      topic,
+      topicAuto,
+      topicAiGenerated,
+      ...(topicAiGeneratedAtMessageCount !== undefined ? { topicAiGeneratedAtMessageCount } : {}),
+      usedModes: mergedModes,
+    };
 
     await query(
       `INSERT INTO sessions (room, owner_id, topic, upload_id, view_mode, used_modes, message_count, state, version, thumbnail, created_at, updated_at)
